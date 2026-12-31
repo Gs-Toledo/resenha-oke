@@ -1,0 +1,65 @@
+name: Release Windows Installer (.exe)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Tag da release (ex: v0.1.0)"
+        required: false
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run frontend tests & typecheck
+        run: |
+          npm test
+          npm run build
+
+      - name: Run Rust tests
+        run: cargo test --lib --manifest-path src-tauri/Cargo.toml
+
+      - name: Build Tauri NSIS installer & publish Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name || 'v0.1.0' }}
+          releaseName: "Resenha-okê __VERSION__"
+          releaseBody: |
+            Instalador Windows do **Resenha-okê** (Tauri v2 Rust + React, sem Python).
+
+            ### Como usar no notebook Windows
+            1. Baixe e execute o arquivo **`Resenha-okê_*_x64-setup.exe`** abaixo.
+            2. Na primeira abertura, clique em **Baixar tudo automaticamente** para instalar localmente o `yt-dlp`, `FFmpeg`, ONNX Runtime (DirectML/CPU), MDX-Net e Whisper.
+            3. Escolha a música no YouTube (marcando **Já é karaokê** se o vídeo já for karaokê) e cante!
+          releaseDraft: false
+          prerelease: false
+          args: "--bundles nsis"
