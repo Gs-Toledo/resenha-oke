@@ -1,6 +1,7 @@
 pub mod lyrics;
 pub mod models;
 pub mod paths;
+pub mod separation;
 pub mod settings;
 pub mod tools;
 pub mod youtube;
