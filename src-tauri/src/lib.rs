@@ -1,3 +1,4 @@
+pub mod lyrics;
 pub mod models;
 pub mod paths;
 pub mod settings;
