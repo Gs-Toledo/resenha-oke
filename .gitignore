@@ -1,0 +1,15 @@
+# Dependencies & Build outputs
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+*.log
+
+# Local scratch & SDD workspace
+.superpowers/
+.env
+.env.*
+
+# OS files
+Thumbs.db
+.DS_Store
