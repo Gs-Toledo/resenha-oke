@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -66,7 +66,6 @@ impl QueueManager {
     }
 
     pub fn play_now(&mut self, req: EnqueueRequest) -> QueueItem {
-        // Cancel any currently running preparation job so the urgent song starts immediately
         if let Some(ref active) = self.active_job {
             active.control.cancel.store(true, Ordering::SeqCst);
             active.control.pause.store(false, Ordering::SeqCst);
@@ -84,6 +83,7 @@ impl QueueManager {
             song_meta: None,
         };
         self.items.insert(0, item.clone());
+        self.reconcile_active_job_priority();
         item
     }
 
@@ -96,7 +96,30 @@ impl QueueManager {
         }
         let before = self.items.len();
         self.items.retain(|i| i.id != item_id);
+        self.reconcile_active_job_priority();
         self.items.len() != before
+    }
+
+    pub fn remove_by_video(&mut self, video_id: &str, mode: SongMode) -> bool {
+        let matching_ids: Vec<String> = self
+            .items
+            .iter()
+            .filter(|i| i.video_id == video_id && i.mode == mode)
+            .map(|i| i.id.clone())
+            .collect();
+        let mut removed = false;
+        for id in matching_ids {
+            removed |= self.remove(&id);
+        }
+        removed
+    }
+
+    pub fn clear_all(&mut self) {
+        if let Some(ref active) = self.active_job {
+            active.control.cancel.store(true, Ordering::SeqCst);
+            active.control.pause.store(false, Ordering::SeqCst);
+        }
+        self.items.clear();
     }
 
     pub fn reorder(&mut self, from_idx: usize, to_idx: usize) -> bool {
@@ -105,6 +128,7 @@ impl QueueManager {
         }
         let item = self.items.remove(from_idx);
         self.items.insert(to_idx, item);
+        self.reconcile_active_job_priority();
         true
     }
 
@@ -118,12 +142,37 @@ impl QueueManager {
                 }
             }
         }
+        self.reconcile_active_job_priority();
         self.items.first().cloned()
     }
 
-    /// Selects the highest-priority item needing preparation:
-    /// - Index 0 (current song) always prepares (even if mic is active).
-    /// - Index 1 (next song) pre-converts in background only when `mic_active == false`.
+    /// Ensures active job pause state ALWAYS matches its current index & `mic_active`:
+    /// - Promoted to index 0 => unpause immediately and restore prior status.
+    /// - Background (index >= 1) while `mic_active` => pause immediately.
+    fn reconcile_active_job_priority(&mut self) {
+        if let Some(ref mut job) = self.active_job {
+            if let Some(idx) = self.items.iter().position(|i| i.id == job.item_id) {
+                let should_pause = self.mic_active && idx > 0;
+                if should_pause {
+                    job.control.pause.store(true, Ordering::SeqCst);
+                    if self.items[idx].status != QueueStatus::PausedForMic {
+                        job.last_status_before_pause = Some(self.items[idx].status.clone());
+                        self.items[idx].status = QueueStatus::PausedForMic;
+                    }
+                } else {
+                    job.control.pause.store(false, Ordering::SeqCst);
+                    if self.items[idx].status == QueueStatus::PausedForMic {
+                        let prev = job
+                            .last_status_before_pause
+                            .take()
+                            .unwrap_or(QueueStatus::Pending);
+                        self.items[idx].status = prev;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn next_job_to_prepare(&mut self) -> Option<(QueueItem, SeparationControl)> {
         if self.active_job.is_some() {
             return None;
@@ -153,6 +202,13 @@ impl QueueManager {
     }
 
     pub fn update_status(&mut self, item_id: &str, status: QueueStatus) {
+        if let Some(ref mut job) = self.active_job {
+            if job.item_id == item_id && job.control.pause.load(Ordering::SeqCst) {
+                // Keep PausedForMic visible while paused, remembering the real next status for resume
+                job.last_status_before_pause = Some(status);
+                return;
+            }
+        }
         if let Some(item) = self.items.iter_mut().find(|i| i.id == item_id) {
             item.status = status;
         }
@@ -181,34 +237,20 @@ impl QueueManager {
         }
     }
 
-    pub fn set_mic_active(&mut self, active: bool) {
-        self.mic_active = active;
-        if let Some(ref mut job) = self.active_job {
-            let idx = self.items.iter().position(|i| i.id == job.item_id);
-            let is_background = idx.map(|i| i > 0).unwrap_or(false);
-            if is_background {
-                if active {
-                    job.control.pause.store(true, Ordering::SeqCst);
-                    if let Some(i) = idx {
-                        if self.items[i].status != QueueStatus::PausedForMic {
-                            job.last_status_before_pause = Some(self.items[i].status.clone());
-                            self.items[i].status = QueueStatus::PausedForMic;
-                        }
-                    }
-                } else {
-                    job.control.pause.store(false, Ordering::SeqCst);
-                    if let Some(i) = idx {
-                        if self.items[i].status == QueueStatus::PausedForMic {
-                            let prev = job
-                                .last_status_before_pause
-                                .take()
-                                .unwrap_or(QueueStatus::Pending);
-                            self.items[i].status = prev;
-                        }
-                    }
-                }
+    /// Unified cancel-cleanup: if the cancelled item is still in the queue (e.g. preempted by Play Now),
+    /// reset it to `Pending` so the scheduler picks it back up later.
+    pub fn cancel_and_finish_job(&mut self, item_id: &str) {
+        if let Some(item) = self.items.iter_mut().find(|i| i.id == item_id) {
+            if item.status != QueueStatus::Ready {
+                item.status = QueueStatus::Pending;
             }
         }
+        self.finish_job(item_id);
+    }
+
+    pub fn set_mic_active(&mut self, active: bool) {
+        self.mic_active = active;
+        self.reconcile_active_job_priority();
     }
 
     pub fn is_mic_active(&self) -> bool {
@@ -229,7 +271,34 @@ pub fn emit_queue_update(app: &AppHandle, queue: &Arc<Mutex<QueueManager>>) {
     }
 }
 
-/// Runs the preparation pipeline (Path A or Path B) for a single queue item.
+fn move_staged_file(src: &Path, dst: &Path) -> Result<PathBuf, String> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Falha ao criar pasta final {:?}: {}", parent, e))?;
+    }
+    if fs::rename(src, dst).is_ok() {
+        return Ok(dst.to_path_buf());
+    }
+    fs::copy(src, dst).map_err(|e| format!("Falha ao mover arquivo final {:?}: {}", dst, e))?;
+    let _ = fs::remove_file(src);
+    Ok(dst.to_path_buf())
+}
+
+fn abort_cancelled(
+    app: &AppHandle,
+    queue: &Arc<Mutex<QueueManager>>,
+    item_id: &str,
+    work_dir: &Path,
+) {
+    let _ = fs::remove_dir_all(work_dir);
+    if let Ok(mut q) = queue.lock() {
+        q.cancel_and_finish_job(item_id);
+    }
+    emit_queue_update(app, queue);
+}
+
+/// Runs the preparation pipeline (Path A or Path B) for a single queue item,
+/// staging all files inside `work_dir` and committing into `song_dir` only on full success.
 pub async fn prepare_queue_item(
     app: AppHandle,
     paths: AppPaths,
@@ -264,7 +333,6 @@ pub async fn prepare_queue_item(
         .map(|lib| lib.song_dir(&item.video_id, item.mode))
         .unwrap_or_else(|_| paths.library_dir().join(&item.video_id));
     let work_dir = paths.temp_dir().join(&item.id);
-    let _ = fs::create_dir_all(&song_dir);
     let _ = fs::create_dir_all(&work_dir);
 
     let result: Result<SongMeta, String> = match item.mode {
@@ -276,39 +344,41 @@ pub async fn prepare_queue_item(
 
             let p_clone = paths.clone();
             let vid = item.video_id.clone();
-            let out_dir = song_dir.clone();
+            let stage_dir = work_dir.clone();
             let ck = cookies.clone();
+            let cancel_flag = Arc::clone(&control.cancel);
             let dl_res = tokio::task::spawn_blocking(move || {
-                download_karaoke_video(&p_clone, &vid, &out_dir, ck.as_deref())
+                download_karaoke_video(&p_clone, &vid, &stage_dir, ck.as_deref(), Some(&cancel_flag))
             })
             .await
             .map_err(|e| format!("Erro interno no download: {}", e))
             .and_then(|r| r);
 
-            if control.cancel.load(Ordering::SeqCst) {
-                let _ = fs::remove_dir_all(&work_dir);
-                if let Ok(mut q) = queue.lock() {
-                    q.finish_job(&item.id);
-                }
-                emit_queue_update(&app, &queue);
+            if control.cancel.load(Ordering::SeqCst)
+                || dl_res.as_ref().err().map(|s| s == "CANCELLED").unwrap_or(false)
+            {
+                abort_cancelled(&app, &queue, &item.id, &work_dir);
                 return;
             }
 
-            dl_res.map(|mp4_path| SongMeta {
-                video_id: item.video_id.clone(),
-                mode: SongMode::AlreadyKaraoke,
-                title: item.title.clone(),
-                channel: item.channel.clone(),
-                duration_sec: item.duration_sec,
-                thumbnail_url: item.thumbnail_url.clone(),
-                video_path: Some(mp4_path.to_string_lossy().to_string()),
-                instrumental_path: None,
-                vocals_path: None,
-                lyrics_path: None,
-                lyrics_source: LyricsSource::None,
-                lyrics_offset_sec: 0.0,
-                lyrics_candidates: Vec::new(),
-                updated_at: Utc::now().to_rfc3339(),
+            dl_res.and_then(|staged_mp4| {
+                let final_mp4 = move_staged_file(&staged_mp4, &song_dir.join("video.mp4"))?;
+                Ok(SongMeta {
+                    video_id: item.video_id.clone(),
+                    mode: SongMode::AlreadyKaraoke,
+                    title: item.title.clone(),
+                    channel: item.channel.clone(),
+                    duration_sec: item.duration_sec,
+                    thumbnail_url: item.thumbnail_url.clone(),
+                    video_path: Some(final_mp4.to_string_lossy().to_string()),
+                    instrumental_path: None,
+                    vocals_path: None,
+                    lyrics_path: None,
+                    lyrics_source: LyricsSource::None,
+                    lyrics_offset_sec: 0.0,
+                    lyrics_candidates: Vec::new(),
+                    updated_at: Utc::now().to_rfc3339(),
+                })
             })
         }
         SongMode::Converted => {
@@ -322,13 +392,32 @@ pub async fn prepare_queue_item(
             let dl_dir = work_dir.clone();
             let dl_video = settings.download_video_for_converted;
             let ck = cookies.clone();
+            let cancel_flag = Arc::clone(&control.cancel);
 
             let media_res = tokio::task::spawn_blocking(move || {
-                download_normal_media(&p_clone, &vid, &dl_dir, dl_video, ck.as_deref())
+                download_normal_media(
+                    &p_clone,
+                    &vid,
+                    &dl_dir,
+                    dl_video,
+                    ck.as_deref(),
+                    Some(&cancel_flag),
+                )
             })
             .await
             .map_err(|e| format!("Erro interno no download: {}", e))
             .and_then(|r| r);
+
+            if control.cancel.load(Ordering::SeqCst)
+                || media_res
+                    .as_ref()
+                    .err()
+                    .map(|s| s == "CANCELLED")
+                    .unwrap_or(false)
+            {
+                abort_cancelled(&app, &queue, &item.id, &work_dir);
+                return;
+            }
 
             let media = match media_res {
                 Ok(m) => m,
@@ -343,43 +432,19 @@ pub async fn prepare_queue_item(
                 }
             };
 
-            if control.cancel.load(Ordering::SeqCst) {
-                let _ = fs::remove_dir_all(&work_dir);
-                if let Ok(mut q) = queue.lock() {
-                    q.finish_job(&item.id);
-                }
-                emit_queue_update(&app, &queue);
-                return;
-            }
-
-            // Move optional background video into song_dir
-            let final_video_path = if let Some(ref src_mp4) = media.video_mp4 {
-                let dst = song_dir.join("video.mp4");
-                let _ = fs::remove_file(&dst);
-                if fs::rename(src_mp4, &dst).is_ok() {
-                    Some(dst)
-                } else if fs::copy(src_mp4, &dst).is_ok() {
-                    Some(dst)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            // 2. Vocal Separation (MDX-Net 2-stem)
+            // 2. Vocal Separation staged inside work_dir (never leaves partial files in library/)
             if let Ok(mut q) = queue.lock() {
                 q.update_status(&item.id, QueueStatus::Separating { progress: 0.0 });
             }
             emit_queue_update(&app, &queue);
 
-            let inst_path = song_dir.join("instrumental.wav");
-            let voc_path = song_dir.join("vocals.wav");
+            let staged_inst = work_dir.join("instrumental.wav");
+            let staged_voc = work_dir.join("vocals.wav");
 
             let p_sep = paths.clone();
             let audio_in = media.audio_wav.clone();
-            let inst_out = inst_path.clone();
-            let voc_out = voc_path.clone();
+            let inst_out = staged_inst.clone();
+            let voc_out = staged_voc.clone();
             let use_dml = settings.use_directml;
             let ctrl_sep = control.clone();
             let app_prog = app.clone();
@@ -396,12 +461,10 @@ pub async fn prepare_queue_item(
                     &ctrl_sep,
                     |pct| {
                         if let Ok(mut q) = q_prog.lock() {
-                            if !ctrl_sep.pause.load(Ordering::SeqCst) {
-                                q.update_status(
-                                    &item_id_prog,
-                                    QueueStatus::Separating { progress: pct },
-                                );
-                            }
+                            q.update_status(
+                                &item_id_prog,
+                                QueueStatus::Separating { progress: pct },
+                            );
                         }
                         emit_queue_update(&app_prog, &q_prog);
                     },
@@ -414,14 +477,7 @@ pub async fn prepare_queue_item(
             match sep_res {
                 Ok(_) => {}
                 Err(SeparationError::Cancelled) => {
-                    let _ = fs::remove_dir_all(&work_dir);
-                    if let Ok(mut q) = queue.lock() {
-                        if q.items().iter().any(|i| i.id == item.id) {
-                            q.update_status(&item.id, QueueStatus::Pending);
-                        }
-                        q.finish_job(&item.id);
-                    }
-                    emit_queue_update(&app, &queue);
+                    abort_cancelled(&app, &queue, &item.id, &work_dir);
                     return;
                 }
                 Err(e) => {
@@ -441,15 +497,11 @@ pub async fn prepare_queue_item(
             }
 
             if control.cancel.load(Ordering::SeqCst) {
-                let _ = fs::remove_dir_all(&work_dir);
-                if let Ok(mut q) = queue.lock() {
-                    q.finish_job(&item.id);
-                }
-                emit_queue_update(&app, &queue);
+                abort_cancelled(&app, &queue, &item.id, &work_dir);
                 return;
             }
 
-            // 3. Synced lyrics cascade (LRCLIB -> YouTube captions -> Whisper local)
+            // 3. Synced lyrics cascade (respects pause/cancel before running local Whisper)
             if let Ok(mut q) = queue.lock() {
                 q.update_status(&item.id, QueueStatus::FetchingLyrics);
             }
@@ -461,31 +513,53 @@ pub async fn prepare_queue_item(
                 &item.channel,
                 item.duration_sec,
                 media.subtitles_vtt.as_deref(),
-                &voc_path,
+                &staged_voc,
                 &work_dir,
+                Some(control.clone()),
             )
             .await;
 
-            let lrc_path = song_dir.join("lyrics.lrc");
-            let lrc_text = serialize_lrc(&lyrics_res.lines);
-            let _ = fs::write(&lrc_path, lrc_text);
+            if control.cancel.load(Ordering::SeqCst) {
+                abort_cancelled(&app, &queue, &item.id, &work_dir);
+                return;
+            }
 
-            Ok(SongMeta {
-                video_id: item.video_id.clone(),
-                mode: SongMode::Converted,
-                title: item.title.clone(),
-                channel: item.channel.clone(),
-                duration_sec: item.duration_sec,
-                thumbnail_url: item.thumbnail_url.clone(),
-                video_path: final_video_path.map(|p| p.to_string_lossy().to_string()),
-                instrumental_path: Some(inst_path.to_string_lossy().to_string()),
-                vocals_path: Some(voc_path.to_string_lossy().to_string()),
-                lyrics_path: Some(lrc_path.to_string_lossy().to_string()),
-                lyrics_source: lyrics_res.source,
-                lyrics_offset_sec: 0.0,
-                lyrics_candidates: lyrics_res.candidates,
-                updated_at: Utc::now().to_rfc3339(),
-            })
+            // 4. Commit all staged files atomically into final `song_dir`
+            let commit_res: Result<SongMeta, String> = (|| {
+                let final_inst = move_staged_file(&staged_inst, &song_dir.join("instrumental.wav"))?;
+                let final_voc = move_staged_file(&staged_voc, &song_dir.join("vocals.wav"))?;
+                let final_video = if let Some(ref src_mp4) = media.video_mp4 {
+                    Some(move_staged_file(src_mp4, &song_dir.join("video.mp4"))?)
+                } else {
+                    None
+                };
+                let lrc_path = song_dir.join("lyrics.lrc");
+                let lrc_text = serialize_lrc(&lyrics_res.lines);
+                fs::write(&lrc_path, lrc_text)
+                    .map_err(|e| format!("Falha ao gravar lyrics.lrc: {}", e))?;
+
+                Ok(SongMeta {
+                    video_id: item.video_id.clone(),
+                    mode: SongMode::Converted,
+                    title: item.title.clone(),
+                    channel: item.channel.clone(),
+                    duration_sec: item.duration_sec,
+                    thumbnail_url: item.thumbnail_url.clone(),
+                    video_path: final_video.map(|p| p.to_string_lossy().to_string()),
+                    instrumental_path: Some(final_inst.to_string_lossy().to_string()),
+                    vocals_path: Some(final_voc.to_string_lossy().to_string()),
+                    lyrics_path: Some(lrc_path.to_string_lossy().to_string()),
+                    lyrics_source: lyrics_res.source,
+                    lyrics_offset_sec: 0.0,
+                    lyrics_candidates: lyrics_res.candidates,
+                    updated_at: Utc::now().to_rfc3339(),
+                })
+            })();
+
+            if commit_res.is_err() {
+                let _ = fs::remove_dir_all(&song_dir);
+            }
+            commit_res
         }
     };
 
@@ -496,6 +570,7 @@ pub async fn prepare_queue_item(
             if let Ok(mut lib) = library.lock() {
                 let _ = lib.upsert(meta.clone());
             }
+            let _ = app.emit("library-updated", ());
             if let Ok(mut q) = queue.lock() {
                 q.mark_ready(&item.id, meta);
                 q.finish_job(&item.id);
@@ -601,5 +676,39 @@ mod tests {
         assert!(q.remove(&item.id));
         assert!(ctrl.cancel.load(Ordering::SeqCst));
         assert!(q.items().is_empty());
+    }
+
+    #[test]
+    fn test_promoting_paused_background_job_to_head_unpauses_it() {
+        let mut q = QueueManager::new();
+        let head = q.enqueue(req("a", SongMode::Converted));
+        q.mark_ready(&head.id, ready_meta("a", SongMode::Converted));
+        let bg = q.enqueue(req("b", SongMode::Converted));
+
+        let (_job, bg_ctrl) = q.next_job_to_prepare().unwrap();
+        q.set_mic_active(true);
+        assert!(bg_ctrl.pause.load(Ordering::SeqCst));
+        assert_eq!(q.items()[1].status, QueueStatus::PausedForMic);
+
+        q.advance_next();
+        assert_eq!(q.items()[0].id, bg.id);
+        assert!(!bg_ctrl.pause.load(Ordering::SeqCst));
+        assert_ne!(q.items()[0].status, QueueStatus::PausedForMic);
+    }
+
+    #[test]
+    fn test_cancel_and_reset_if_present_makes_preempted_item_runnable_again() {
+        let mut q = QueueManager::new();
+        let head = q.enqueue(req("a", SongMode::Converted));
+        q.mark_ready(&head.id, ready_meta("a", SongMode::Converted));
+        let bg = q.enqueue(req("b", SongMode::Converted));
+
+        let (_job, _ctrl) = q.next_job_to_prepare().unwrap();
+        q.update_status(&bg.id, QueueStatus::Downloading);
+        let _urgent = q.play_now(req("c", SongMode::Converted));
+
+        q.cancel_and_finish_job(&bg.id);
+        let bg_now = q.items().into_iter().find(|i| i.id == bg.id).unwrap();
+        assert_eq!(bg_now.status, QueueStatus::Pending);
     }
 }

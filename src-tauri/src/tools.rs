@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{Cursor, Read, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
 use futures_util::StreamExt;
@@ -102,7 +102,7 @@ pub fn extract_files_from_zip(
     wanted_names: &[&str],
     include_dlls: bool,
 ) -> Result<Vec<PathBuf>, String> {
-    extract_files_from_zip_filtered(zip_bytes, dest_dir, wanted_names, include_dlls, None)
+    extract_files_from_reader(Cursor::new(zip_bytes), dest_dir, wanted_names, include_dlls, None)
 }
 
 pub fn extract_files_from_zip_filtered(
@@ -112,11 +112,39 @@ pub fn extract_files_from_zip_filtered(
     include_dlls: bool,
     path_contains: Option<&str>,
 ) -> Result<Vec<PathBuf>, String> {
+    extract_files_from_reader(
+        Cursor::new(zip_bytes),
+        dest_dir,
+        wanted_names,
+        include_dlls,
+        path_contains,
+    )
+}
+
+pub fn extract_files_from_zip_file(
+    zip_path: &Path,
+    dest_dir: &Path,
+    wanted_names: &[&str],
+    include_dlls: bool,
+    path_contains: Option<&str>,
+) -> Result<Vec<PathBuf>, String> {
+    let file =
+        fs::File::open(zip_path).map_err(|e| format!("Falha ao abrir ZIP {:?}: {}", zip_path, e))?;
+    extract_files_from_reader(file, dest_dir, wanted_names, include_dlls, path_contains)
+}
+
+fn extract_files_from_reader<R: Read + io::Seek>(
+    reader: R,
+    dest_dir: &Path,
+    wanted_names: &[&str],
+    include_dlls: bool,
+    path_contains: Option<&str>,
+) -> Result<Vec<PathBuf>, String> {
     fs::create_dir_all(dest_dir)
         .map_err(|e| format!("Falha ao criar pasta de extração {:?}: {}", dest_dir, e))?;
 
-    let mut archive = ZipArchive::new(Cursor::new(zip_bytes))
-        .map_err(|e| format!("Arquivo ZIP inválido: {}", e))?;
+    let mut archive =
+        ZipArchive::new(reader).map_err(|e| format!("Arquivo ZIP inválido: {}", e))?;
     let mut extracted = Vec::new();
     let filter_lower = path_contains.map(|s| s.to_lowercase());
 
@@ -148,15 +176,19 @@ pub fn extract_files_from_zip_filtered(
 
         let target = dest_dir.join(file_name);
         let tmp = dest_dir.join(format!("{}.part", file_name));
-        let mut buf = Vec::new();
-        entry
-            .read_to_end(&mut buf)
+        let mut out_file = fs::File::create(&tmp)
+            .map_err(|e| format!("Erro ao criar arquivo temporário {}: {}", file_name, e))?;
+        io::copy(&mut entry, &mut out_file)
             .map_err(|e| format!("Erro ao extrair {}: {}", file_name, e))?;
-        fs::write(&tmp, &buf)
-            .map_err(|e| format!("Erro ao gravar {}: {}", file_name, e))?;
-        let _ = fs::remove_file(&target);
-        fs::rename(&tmp, &target)
+        out_file
+            .flush()
             .map_err(|e| format!("Erro ao finalizar {}: {}", file_name, e))?;
+        drop(out_file);
+
+        fs::rename(&tmp, &target).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("Erro ao finalizar {}: {}", file_name, e)
+        })?;
         extracted.push(target);
     }
 
@@ -176,8 +208,9 @@ async fn download_to_file<F>(
     dest: &Path,
     id: ToolId,
     label: &str,
+    emit_done: bool,
     on_progress: &F,
-) -> Result<(), String>
+) -> Result<u64, String>
 where
     F: Fn(ToolProgressEvent) + Send + Sync,
 {
@@ -203,7 +236,10 @@ where
     let mut last_reported: u64 = 0;
 
     while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| format!("Erro durante download de {}: {}", label, e))?;
+        let bytes = chunk.map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("Erro durante download de {}: {}", label, e)
+        })?;
         file.write_all(&bytes)
             .map_err(|e| format!("Erro ao gravar {}: {}", label, e))?;
         downloaded += bytes.len() as u64;
@@ -224,62 +260,66 @@ where
         .map_err(|e| format!("Erro ao finalizar gravação de {}: {}", label, e))?;
     drop(file);
 
-    let _ = fs::remove_file(dest);
-    fs::rename(&tmp, dest).map_err(|e| format!("Erro ao mover {} para destino: {}", label, e))?;
+    fs::rename(&tmp, dest).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Erro ao mover {} para destino (verifique se não está em uso): {}", label, e)
+    })?;
+
+    if emit_done {
+        on_progress(ToolProgressEvent {
+            id,
+            label: label.to_string(),
+            downloaded_bytes: downloaded,
+            total_bytes: total.or(Some(downloaded)),
+            stage: "done".to_string(),
+            done: true,
+            error: None,
+        });
+    }
+    Ok(downloaded)
+}
+
+async fn download_and_extract_zip<F>(
+    client: &reqwest::Client,
+    paths: &AppPaths,
+    url: &str,
+    id: ToolId,
+    label: &str,
+    wanted: &'static [&'static str],
+    include_dlls: bool,
+    path_contains: Option<&'static str>,
+    on_progress: &F,
+) -> Result<(Vec<PathBuf>, u64), String>
+where
+    F: Fn(ToolProgressEvent) + Send + Sync,
+{
+    let zip_tmp = paths
+        .temp_dir()
+        .join(format!("download_{:?}_{}.zip", id, uuid::Uuid::new_v4()));
+    let size = download_to_file(client, url, &zip_tmp, id, label, false, on_progress).await?;
 
     on_progress(ToolProgressEvent {
         id,
         label: label.to_string(),
-        downloaded_bytes: downloaded,
-        total_bytes: total.or(Some(downloaded)),
-        stage: "done".to_string(),
-        done: true,
+        downloaded_bytes: size,
+        total_bytes: Some(size),
+        stage: "extracting".to_string(),
+        done: false,
         error: None,
     });
-    Ok(())
-}
 
-async fn download_bytes<F>(
-    client: &reqwest::Client,
-    url: &str,
-    id: ToolId,
-    label: &str,
-    on_progress: &F,
-) -> Result<Vec<u8>, String>
-where
-    F: Fn(ToolProgressEvent) + Send + Sync,
-{
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("Falha ao baixar {}: {}", label, e))?
-        .error_for_status()
-        .map_err(|e| format!("Servidor retornou erro ao baixar {}: {}", label, e))?;
+    let dest_dir = paths.tools_dir();
+    let zip_for_task = zip_tmp.clone();
+    let extracted = tokio::task::spawn_blocking(move || {
+        let res =
+            extract_files_from_zip_file(&zip_for_task, &dest_dir, wanted, include_dlls, path_contains);
+        let _ = fs::remove_file(&zip_for_task);
+        res
+    })
+    .await
+    .map_err(|e| format!("Falha interna ao extrair {}: {}", label, e))??;
 
-    let total = resp.content_length();
-    let mut out = Vec::with_capacity(total.unwrap_or(0) as usize);
-    let mut stream = resp.bytes_stream();
-    let mut last_reported: u64 = 0;
-
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| format!("Erro durante download de {}: {}", label, e))?;
-        out.extend_from_slice(&bytes);
-        let downloaded = out.len() as u64;
-        if downloaded.saturating_sub(last_reported) >= 256 * 1024 || total == Some(downloaded) {
-            last_reported = downloaded;
-            on_progress(ToolProgressEvent {
-                id,
-                label: label.to_string(),
-                downloaded_bytes: downloaded,
-                total_bytes: total,
-                stage: "downloading".to_string(),
-                done: false,
-                error: None,
-            });
-        }
-    }
-    Ok(out)
+    Ok((extracted, size))
 }
 
 pub async fn install_missing_tools<F>(paths: &AppPaths, on_progress: F) -> Result<(), String>
@@ -305,40 +345,38 @@ where
         }
 
         let res = match status.id {
-            ToolId::YtDlp => {
-                download_to_file(
+            ToolId::YtDlp => download_to_file(
+                &client,
+                YT_DLP_URL,
+                &paths.yt_dlp_path(),
+                ToolId::YtDlp,
+                &status.label,
+                true,
+                &on_progress,
+            )
+            .await
+            .map(|_| ()),
+            ToolId::Ffmpeg => {
+                let (extracted, size) = download_and_extract_zip(
                     &client,
-                    YT_DLP_URL,
-                    &paths.yt_dlp_path(),
-                    ToolId::YtDlp,
+                    paths,
+                    FFMPEG_ZIP_URL,
+                    ToolId::Ffmpeg,
                     &status.label,
+                    &["ffmpeg.exe"],
+                    false,
+                    None,
                     &on_progress,
                 )
-                .await
-            }
-            ToolId::Ffmpeg => {
-                let bytes =
-                    download_bytes(&client, FFMPEG_ZIP_URL, ToolId::Ffmpeg, &status.label, &on_progress)
-                        .await?;
-                on_progress(ToolProgressEvent {
-                    id: ToolId::Ffmpeg,
-                    label: status.label.clone(),
-                    downloaded_bytes: bytes.len() as u64,
-                    total_bytes: Some(bytes.len() as u64),
-                    stage: "extracting".to_string(),
-                    done: false,
-                    error: None,
-                });
-                let extracted =
-                    extract_files_from_zip(&bytes, &paths.tools_dir(), &["ffmpeg.exe"], false)?;
+                .await?;
                 if extracted.is_empty() {
                     Err("ffmpeg.exe não encontrado no pacote baixado.".to_string())
                 } else {
                     on_progress(ToolProgressEvent {
                         id: ToolId::Ffmpeg,
                         label: status.label.clone(),
-                        downloaded_bytes: bytes.len() as u64,
-                        total_bytes: Some(bytes.len() as u64),
+                        downloaded_bytes: size,
+                        total_bytes: Some(size),
                         stage: "done".to_string(),
                         done: true,
                         error: None,
@@ -347,56 +385,43 @@ where
                 }
             }
             ToolId::OnnxRuntime => {
-                let ort_bytes = download_bytes(
+                let (extracted, size) = download_and_extract_zip(
                     &client,
+                    paths,
                     ONNX_DIRECTML_NUPKG_URL,
                     ToolId::OnnxRuntime,
                     &status.label,
-                    &on_progress,
-                )
-                .await?;
-                on_progress(ToolProgressEvent {
-                    id: ToolId::OnnxRuntime,
-                    label: status.label.clone(),
-                    downloaded_bytes: ort_bytes.len() as u64,
-                    total_bytes: Some(ort_bytes.len() as u64),
-                    stage: "extracting".to_string(),
-                    done: false,
-                    error: None,
-                });
-                let extracted = extract_files_from_zip_filtered(
-                    &ort_bytes,
-                    &paths.tools_dir(),
                     &["onnxruntime.dll", "onnxruntime_providers_shared.dll"],
                     false,
                     Some("win-x64/native"),
-                )?;
-                // DirectML companion DLL (best effort — CPU still works if unavailable)
-                if let Ok(dml_bytes) = download_bytes(
+                    &on_progress,
+                )
+                .await?;
+                // Also fetch companion DirectML.dll for Windows GPU acceleration (best-effort)
+                let _ = download_and_extract_zip(
                     &client,
+                    paths,
                     DIRECTML_NUPKG_URL,
                     ToolId::OnnxRuntime,
                     "DirectML (aceleração GPU Windows)",
+                    &["DirectML.dll"],
+                    false,
+                    Some("x64-win"),
                     &on_progress,
                 )
-                .await
+                .await;
+
+                if !extracted
+                    .iter()
+                    .any(|p| p.file_name().and_then(|n| n.to_str()) == Some("onnxruntime.dll"))
                 {
-                    let _ = extract_files_from_zip_filtered(
-                        &dml_bytes,
-                        &paths.tools_dir(),
-                        &["DirectML.dll"],
-                        false,
-                        Some("x64-win"),
-                    );
-                }
-                if extracted.is_empty() {
                     Err("onnxruntime.dll (win-x64) não encontrada no pacote NuGet.".to_string())
                 } else {
                     on_progress(ToolProgressEvent {
                         id: ToolId::OnnxRuntime,
                         label: status.label.clone(),
-                        downloaded_bytes: ort_bytes.len() as u64,
-                        total_bytes: Some(ort_bytes.len() as u64),
+                        downloaded_bytes: size,
+                        total_bytes: Some(size),
                         stage: "done".to_string(),
                         done: true,
                         error: None,
@@ -404,41 +429,30 @@ where
                     Ok(())
                 }
             }
-            ToolId::MdxModel => {
-                download_to_file(
-                    &client,
-                    MDX_MODEL_URL,
-                    &paths.mdx_model_path(),
-                    ToolId::MdxModel,
-                    &status.label,
-                    &on_progress,
-                )
-                .await
-            }
+            ToolId::MdxModel => download_to_file(
+                &client,
+                MDX_MODEL_URL,
+                &paths.mdx_model_path(),
+                ToolId::MdxModel,
+                &status.label,
+                true,
+                &on_progress,
+            )
+            .await
+            .map(|_| ()),
             ToolId::WhisperCli => {
-                let bytes = download_bytes(
+                let (extracted, size) = download_and_extract_zip(
                     &client,
+                    paths,
                     WHISPER_ZIP_URL,
                     ToolId::WhisperCli,
                     &status.label,
+                    &["whisper-cli.exe"],
+                    true,
+                    None,
                     &on_progress,
                 )
                 .await?;
-                on_progress(ToolProgressEvent {
-                    id: ToolId::WhisperCli,
-                    label: status.label.clone(),
-                    downloaded_bytes: bytes.len() as u64,
-                    total_bytes: Some(bytes.len() as u64),
-                    stage: "extracting".to_string(),
-                    done: false,
-                    error: None,
-                });
-                let extracted = extract_files_from_zip(
-                    &bytes,
-                    &paths.tools_dir(),
-                    &["whisper-cli.exe"],
-                    true,
-                )?;
                 if !extracted
                     .iter()
                     .any(|p| p.file_name().and_then(|n| n.to_str()) == Some("whisper-cli.exe"))
@@ -448,8 +462,8 @@ where
                     on_progress(ToolProgressEvent {
                         id: ToolId::WhisperCli,
                         label: status.label.clone(),
-                        downloaded_bytes: bytes.len() as u64,
-                        total_bytes: Some(bytes.len() as u64),
+                        downloaded_bytes: size,
+                        total_bytes: Some(size),
                         stage: "done".to_string(),
                         done: true,
                         error: None,
@@ -457,17 +471,17 @@ where
                     Ok(())
                 }
             }
-            ToolId::WhisperModel => {
-                download_to_file(
-                    &client,
-                    WHISPER_MODEL_URL,
-                    &paths.whisper_model_path(),
-                    ToolId::WhisperModel,
-                    &status.label,
-                    &on_progress,
-                )
-                .await
-            }
+            ToolId::WhisperModel => download_to_file(
+                &client,
+                WHISPER_MODEL_URL,
+                &paths.whisper_model_path(),
+                ToolId::WhisperModel,
+                &status.label,
+                true,
+                &on_progress,
+            )
+            .await
+            .map(|_| ()),
         };
 
         if let Err(err) = res {
@@ -499,9 +513,11 @@ where
         &paths.yt_dlp_path(),
         ToolId::YtDlp,
         "YouTube (yt-dlp)",
+        true,
         &on_progress,
     )
     .await
+    .map(|_| ())
 }
 
 #[cfg(test)]

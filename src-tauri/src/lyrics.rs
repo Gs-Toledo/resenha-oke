@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -6,7 +7,8 @@ use serde::Deserialize;
 
 use crate::models::{LyricsCandidate, LyricsLine, LyricsSource};
 use crate::paths::AppPaths;
-use crate::youtube::{clean_title_for_lyrics, hidden_command};
+use crate::separation::SeparationControl;
+use crate::youtube::{clean_title_for_lyrics, hidden_command, run_command_cancellable};
 
 #[derive(Debug, Clone)]
 pub struct LyricsResolution {
@@ -133,25 +135,22 @@ pub fn parse_vtt_or_srt(input: &str) -> Vec<LyricsLine> {
     )
     .expect("valid regex");
 
-    let mut result: Vec<LyricsLine> = Vec::new();
+    // Collect raw cues first so we sort chronologically BEFORE rolling-line dedup
+    let mut raw_cues: Vec<(f64, Vec<String>)> = Vec::new();
     let mut current_start: Option<f64> = None;
     let mut buffer: Vec<String> = Vec::new();
 
-    let flush = |start: &mut Option<f64>, buf: &mut Vec<String>, out: &mut Vec<LyricsLine>| {
+    let flush = |start: &mut Option<f64>,
+                 buf: &mut Vec<String>,
+                 out: &mut Vec<(f64, Vec<String>)>| {
         if let Some(time_sec) = start.take() {
-            let joined = clean_subtitle_text(&buf.join(" "));
-            buf.clear();
-            if !joined.is_empty() {
-                let duplicate = out
-                    .last()
-                    .map(|prev| prev.text.eq_ignore_ascii_case(&joined))
-                    .unwrap_or(false);
-                if !duplicate {
-                    out.push(LyricsLine {
-                        time_sec,
-                        text: joined,
-                    });
-                }
+            let cleaned_lines: Vec<String> = buf
+                .drain(..)
+                .map(|l| clean_subtitle_text(&l))
+                .filter(|l| !l.is_empty())
+                .collect();
+            if !cleaned_lines.is_empty() {
+                out.push((time_sec, cleaned_lines));
             }
         } else {
             buf.clear();
@@ -161,7 +160,7 @@ pub fn parse_vtt_or_srt(input: &str) -> Vec<LyricsLine> {
     for raw_line in input.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
-            flush(&mut current_start, &mut buffer, &mut result);
+            flush(&mut current_start, &mut buffer, &mut raw_cues);
             continue;
         }
         if line.starts_with("WEBVTT")
@@ -172,11 +171,10 @@ pub fn parse_vtt_or_srt(input: &str) -> Vec<LyricsLine> {
             continue;
         }
         if let Some(caps) = cue_re.captures(line) {
-            flush(&mut current_start, &mut buffer, &mut result);
+            flush(&mut current_start, &mut buffer, &mut raw_cues);
             current_start = parse_hms_timestamp(&caps[1]);
             continue;
         }
-        // Ignore bare numeric SRT sequence counters before cue timestamp
         if current_start.is_none() && line.chars().all(|c| c.is_ascii_digit()) {
             continue;
         }
@@ -184,21 +182,95 @@ pub fn parse_vtt_or_srt(input: &str) -> Vec<LyricsLine> {
             buffer.push(line.to_string());
         }
     }
-    flush(&mut current_start, &mut buffer, &mut result);
+    flush(&mut current_start, &mut buffer, &mut raw_cues);
 
-    result.sort_by(|a, b| {
-        a.time_sec
-            .partial_cmp(&b.time_sec)
+    raw_cues.sort_by(|a, b| {
+        a.0.partial_cmp(&b.0)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
+
+    let mut result: Vec<LyricsLine> = Vec::new();
+    let mut prev_last_line_lower = String::new();
+
+    for (time_sec, cue_lines) in raw_cues {
+        // Strip rolling prefix line if YouTube auto-captions repeat the previous cue's trailing line
+        let effective: Vec<String> = if cue_lines.len() >= 2
+            && !prev_last_line_lower.is_empty()
+            && cue_lines[0].to_lowercase() == prev_last_line_lower
+        {
+            cue_lines[1..].to_vec()
+        } else {
+            cue_lines.clone()
+        };
+
+        if let Some(last) = cue_lines.last() {
+            prev_last_line_lower = last.to_lowercase();
+        }
+
+        let joined = effective.join(" ");
+        if joined.is_empty() {
+            continue;
+        }
+        let joined_lower = joined.to_lowercase();
+        let duplicate = result
+            .last()
+            .map(|prev| prev.text.to_lowercase() == joined_lower)
+            .unwrap_or(false);
+        if !duplicate {
+            result.push(LyricsLine {
+                time_sec,
+                text: joined,
+            });
+        }
+    }
+
     result
+}
+
+fn tokenize_normalized(s: &str) -> HashSet<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 2)
+        .map(|w| w.to_string())
+        .collect()
+}
+
+fn title_similarity(expected_track: &str, expected_artist: Option<&str>, cand: &LyricsCandidate) -> f64 {
+    let target_tokens = tokenize_normalized(expected_track);
+    if target_tokens.is_empty() {
+        return 1.0;
+    }
+    let cand_track_tokens = tokenize_normalized(&cand.track_name);
+    let track_hits = target_tokens.intersection(&cand_track_tokens).count() as f64;
+    let track_score = track_hits / target_tokens.len() as f64;
+
+    if let Some(artist) = expected_artist {
+        let artist_tokens = tokenize_normalized(artist);
+        if !artist_tokens.is_empty() {
+            let cand_artist_tokens = tokenize_normalized(&cand.artist_name);
+            let artist_hits = artist_tokens.intersection(&cand_artist_tokens).count() as f64;
+            let artist_score = artist_hits / artist_tokens.len() as f64;
+            return track_score * 0.75 + artist_score * 0.25;
+        }
+    }
+    track_score
 }
 
 pub fn select_best_lrclib_candidate(
     candidates: &[LyricsCandidate],
     target_duration_sec: Option<f64>,
 ) -> Option<usize> {
+    select_best_lrclib_candidate_for_title(candidates, "", None, target_duration_sec)
+}
+
+pub fn select_best_lrclib_candidate_for_title(
+    candidates: &[LyricsCandidate],
+    expected_track: &str,
+    expected_artist: Option<&str>,
+    target_duration_sec: Option<f64>,
+) -> Option<usize> {
     let mut best: Option<(usize, f64)> = None;
+    let check_title = !expected_track.trim().is_empty();
 
     for (idx, cand) in candidates.iter().enumerate() {
         let has_synced = cand
@@ -210,23 +282,30 @@ pub fn select_best_lrclib_candidate(
             continue;
         }
 
-        match (target_duration_sec, cand.duration_sec) {
+        let sim = if check_title {
+            title_similarity(expected_track, expected_artist, cand)
+        } else {
+            1.0
+        };
+        if check_title && sim < 0.35 {
+            continue;
+        }
+
+        let dur_penalty = match (target_duration_sec, cand.duration_sec) {
             (Some(target), Some(dur)) => {
                 let diff = (target - dur).abs();
-                if diff <= 5.0 {
-                    if best.map(|(_, b_diff)| diff < b_diff).unwrap_or(true) {
-                        best = Some((idx, diff));
-                    }
+                if diff > 5.0 {
+                    continue;
                 }
+                diff / 5.0
             }
-            (None, _) => {
-                return Some(idx);
-            }
-            (Some(_), None) => {
-                if best.is_none() {
-                    best = Some((idx, 5.0));
-                }
-            }
+            (None, _) => 0.0,
+            (Some(_), None) => 0.9,
+        };
+
+        let score = sim * 2.0 - dur_penalty;
+        if best.map(|(_, b_score)| score > b_score).unwrap_or(true) {
+            best = Some((idx, score));
         }
     }
 
@@ -236,7 +315,7 @@ pub fn select_best_lrclib_candidate(
 pub async fn fetch_lrclib_candidates(
     title: &str,
     channel: &str,
-    _duration_sec: Option<f64>,
+    duration_sec: Option<f64>,
 ) -> Result<Vec<LyricsCandidate>, String> {
     let (parsed_artist, cleaned_track) = clean_title_for_lyrics(title);
     let query = match parsed_artist {
@@ -255,10 +334,22 @@ pub async fn fetch_lrclib_candidates(
         .map_err(|e| format!("Falha ao criar cliente LRCLIB: {}", e))?;
 
     let mut candidates = query_lrclib(&client, &query).await.unwrap_or_default();
-    if candidates.is_empty() && query != cleaned_track {
-        candidates = query_lrclib(&client, &cleaned_track)
-            .await
-            .unwrap_or_default();
+    let has_good = select_best_lrclib_candidate_for_title(
+        &candidates,
+        &cleaned_track,
+        parsed_artist.as_deref(),
+        duration_sec,
+    )
+    .is_some();
+
+    if !has_good && query != cleaned_track {
+        if let Ok(fallback) = query_lrclib(&client, &cleaned_track).await {
+            for cand in fallback {
+                if !candidates.iter().any(|c| c.id == cand.id) {
+                    candidates.push(cand);
+                }
+            }
+        }
     }
 
     Ok(candidates)
@@ -286,7 +377,12 @@ async fn query_lrclib(
 
     Ok(items
         .into_iter()
-        .filter(|i| i.synced_lyrics.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false))
+        .filter(|i| {
+            i.synced_lyrics
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+        })
         .take(8)
         .map(|i| LyricsCandidate {
             id: i.id,
@@ -302,12 +398,18 @@ pub fn transcribe_vocals_with_whisper(
     paths: &AppPaths,
     vocals_wav: &Path,
     work_dir: &Path,
+    control: Option<&SeparationControl>,
 ) -> Result<Vec<LyricsLine>, String> {
+    if let Some(ctrl) = control {
+        ctrl.check_pause_or_cancel().map_err(|e| e.to_string())?;
+    }
     if !paths.whisper_cli_path().exists() || !paths.whisper_model_path().exists() {
         return Err("whisper.cpp ou modelo de voz não está instalado.".to_string());
     }
     fs::create_dir_all(work_dir)
         .map_err(|e| format!("Falha ao criar pasta temporária Whisper: {}", e))?;
+
+    let cancel_flag = control.map(|c| c.cancel.as_ref());
 
     let wav_16k = work_dir.join("vocals_16k.wav");
     let mut ff = hidden_command(&paths.ffmpeg_path());
@@ -322,11 +424,13 @@ pub fn transcribe_vocals_with_whisper(
         .arg("pcm_s16le")
         .arg(&wav_16k);
 
-    let ff_out = ff
-        .output()
-        .map_err(|e| format!("Falha ao rodar FFmpeg para Whisper: {}", e))?;
+    let ff_out = run_command_cancellable(&mut ff, cancel_flag)?;
     if !ff_out.status.success() || !wav_16k.exists() {
         return Err("FFmpeg não conseguiu preparar o áudio 16kHz para o Whisper.".to_string());
+    }
+
+    if let Some(ctrl) = control {
+        ctrl.check_pause_or_cancel().map_err(|e| e.to_string())?;
     }
 
     let out_prefix = work_dir.join("whisper_out");
@@ -342,9 +446,7 @@ pub fn transcribe_vocals_with_whisper(
         .arg("-of")
         .arg(&out_prefix);
 
-    let wh_out = wh
-        .output()
-        .map_err(|e| format!("Falha ao executar whisper-cli.exe: {}", e))?;
+    let wh_out = run_command_cancellable(&mut wh, cancel_flag)?;
     if !wh_out.status.success() {
         let stderr = String::from_utf8_lossy(&wh_out.stderr);
         return Err(format!("Whisper falhou: {}", stderr.trim()));
@@ -367,13 +469,21 @@ pub async fn resolve_lyrics_cascade(
     youtube_vtt: Option<&Path>,
     vocals_wav: &Path,
     work_dir: &Path,
+    control: Option<SeparationControl>,
 ) -> LyricsResolution {
+    let (parsed_artist, cleaned_track) = clean_title_for_lyrics(title);
+
     // 1. LRCLIB online lookup
     let candidates = fetch_lrclib_candidates(title, channel, duration_sec)
         .await
         .unwrap_or_default();
 
-    if let Some(best_idx) = select_best_lrclib_candidate(&candidates, duration_sec) {
+    if let Some(best_idx) = select_best_lrclib_candidate_for_title(
+        &candidates,
+        &cleaned_track,
+        parsed_artist.as_deref(),
+        duration_sec,
+    ) {
         if let Some(ref synced) = candidates[best_idx].synced_lyrics {
             let lines = parse_lrc(synced);
             if !lines.is_empty() {
@@ -400,12 +510,12 @@ pub async fn resolve_lyrics_cascade(
         }
     }
 
-    // 3. Local AI fallback (whisper-cli.exe on isolated vocals)
+    // 3. Local AI fallback (whisper-cli.exe on isolated vocals, respecting pause/cancel)
     let paths_clone = paths.clone();
     let vocals_clone = vocals_wav.to_path_buf();
     let work_clone = work_dir.to_path_buf();
     let whisper_res = tokio::task::spawn_blocking(move || {
-        transcribe_vocals_with_whisper(&paths_clone, &vocals_clone, &work_clone)
+        transcribe_vocals_with_whisper(&paths_clone, &vocals_clone, &work_clone, control.as_ref())
     })
     .await
     .ok()
@@ -497,5 +607,35 @@ mod tests {
         assert_eq!(parsed[0].text, "Primeira linha");
         assert!((parsed[1].time_sec - 125.78).abs() < 0.02);
         assert_eq!(parsed[1].text, "Segunda linha");
+    }
+
+    #[test]
+    fn test_parse_vtt_rolling_cues_strip_overlap_and_sort_before_dedup() {
+        let vtt = "WEBVTT\n\n00:00:04.000 --> 00:00:06.000\nOlha só\nque legal\n\n00:00:01.000 --> 00:00:04.000\nOlha só\n\n00:00:06.000 --> 00:00:08.000\nque legal\ne bonito\n";
+        let lines = parse_vtt_or_srt(vtt);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].text, "Olha só");
+        assert_eq!(lines[1].text, "que legal");
+        assert_eq!(lines[2].text, "e bonito");
+    }
+
+    #[test]
+    fn test_select_best_lrclib_candidate_rejects_unrelated_title_even_with_matching_duration() {
+        let candidates = vec![LyricsCandidate {
+            id: 99,
+            track_name: "Completely Different Song".into(),
+            artist_name: "Unknown Artist".into(),
+            duration_sec: Some(240.0),
+            synced_lyrics: Some("[00:10.00]Wrong lyrics".into()),
+        }];
+        assert_eq!(
+            select_best_lrclib_candidate_for_title(
+                &candidates,
+                "Evidências",
+                Some("Chitãozinho & Xororó"),
+                Some(240.0)
+            ),
+            None
+        );
     }
 }

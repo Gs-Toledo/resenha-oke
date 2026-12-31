@@ -41,3 +41,21 @@ export function formatBytes(bytes: number): string {
   if (mb < 1024) return `${mb.toFixed(1)} MB`;
   return `${(mb / 1024).toFixed(2)} GB`;
 }
+
+export interface AutoAdvanceInput {
+  itemId: string | null;
+  loadedItemId: string | null;
+  alreadyAdvancedId: string | null;
+  finished: boolean;
+  isConvertedReady: boolean;
+}
+
+export function shouldAutoAdvanceTrack(input: AutoAdvanceInput): boolean {
+  if (!input.itemId || !input.isConvertedReady || !input.finished) {
+    return false;
+  }
+  if (input.loadedItemId !== input.itemId) {
+    return false;
+  }
+  return input.alreadyAdvancedId !== input.itemId;
+}

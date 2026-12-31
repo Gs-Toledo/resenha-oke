@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { findActiveLyricIndex, formatTime } from "./lrc";
+import { findActiveLyricIndex, formatTime, shouldAutoAdvanceTrack } from "./lrc";
 
 describe("lrc helpers", () => {
   const sample = [
@@ -25,5 +25,29 @@ describe("lrc helpers", () => {
     expect(formatTime(84.9)).toBe("01:24");
     expect(formatTime(-3)).toBe("00:00");
     expect(formatTime(null)).toBe("--:--");
+  });
+
+  it("prevents cascading auto-advance on a newly promoted ready track", () => {
+    // Stale finished=true from previous song must NOT advance a newly promoted song not yet loaded
+    expect(
+      shouldAutoAdvanceTrack({
+        itemId: "song-2",
+        loadedItemId: "song-1",
+        alreadyAdvancedId: "song-1",
+        finished: true,
+        isConvertedReady: true,
+      })
+    ).toBe(false);
+
+    // Once song-2 is loaded and finishes, it SHOULD advance once
+    expect(
+      shouldAutoAdvanceTrack({
+        itemId: "song-2",
+        loadedItemId: "song-2",
+        alreadyAdvancedId: "song-1",
+        finished: true,
+        isConvertedReady: true,
+      })
+    ).toBe(true);
   });
 });

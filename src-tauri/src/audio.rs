@@ -1,6 +1,5 @@
-use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -8,6 +7,118 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, Stream, SupportedStreamConfig};
 
 use crate::models::{AudioDeviceInfo, MicMode, PlaybackSnapshot};
+
+/// Lock-free bounded SPSC ring buffer for real-time WASAPI audio callbacks (zero allocations, zero Mutex).
+pub struct SpscRing {
+    buf: Vec<AtomicU32>,
+    mask: usize,
+    head: AtomicUsize, // read cursor
+    tail: AtomicUsize, // write cursor
+}
+
+impl SpscRing {
+    pub fn new(min_capacity: usize) -> Self {
+        let cap = min_capacity.max(2).next_power_of_two();
+        let mut buf = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            buf.push(AtomicU32::new(0));
+        }
+        Self {
+            buf,
+            mask: cap - 1,
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.tail
+            .load(Ordering::Acquire)
+            .wrapping_sub(self.head.load(Ordering::Acquire))
+    }
+
+    pub fn push(&self, sample: f32) {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if tail.wrapping_sub(head) >= self.buf.len() {
+            // Advance head by 1 to drop oldest sample cleanly without stalling RT audio
+            self.head.store(head.wrapping_add(1), Ordering::Release);
+        }
+        self.buf[tail & self.mask].store(sample.to_bits(), Ordering::Relaxed);
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+    }
+
+    pub fn pop(&self) -> Option<f32> {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head == tail {
+            return None;
+        }
+        let bits = self.buf[head & self.mask].load(Ordering::Relaxed);
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+        Some(f32::from_bits(bits))
+    }
+
+    pub fn clear(&self) {
+        let tail = self.tail.load(Ordering::Acquire);
+        self.head.store(tail, Ordering::Release);
+    }
+
+    pub fn trim_to(&self, max_keep: usize) {
+        let tail = self.tail.load(Ordering::Acquire);
+        let head = self.head.load(Ordering::Relaxed);
+        let len = tail.wrapping_sub(head);
+        if len > max_keep {
+            self.head
+                .store(tail.wrapping_sub(max_keep), Ordering::Release);
+        }
+    }
+}
+
+/// Real-time linear resampler bridging mismatched Windows mic vs speaker sample rates (e.g., 16kHz -> 48kHz).
+pub struct MicResampler {
+    ratio: f64, // input_rate / output_rate
+    phase: f64,
+    prev: f32,
+    has_prev: bool,
+}
+
+impl MicResampler {
+    pub fn new(input_rate: u32, output_rate: u32) -> Self {
+        let ratio = if output_rate > 0 && input_rate > 0 {
+            input_rate as f64 / output_rate as f64
+        } else {
+            1.0
+        };
+        Self {
+            ratio,
+            phase: 0.0,
+            prev: 0.0,
+            has_prev: false,
+        }
+    }
+
+    pub fn push_sample<F: FnMut(f32)>(&mut self, sample: f32, mut emit: F) {
+        if !self.has_prev {
+            self.prev = sample;
+            self.has_prev = true;
+            return;
+        }
+        while self.phase < 1.0 {
+            let t = self.phase as f32;
+            emit(self.prev + (sample - self.prev) * t);
+            self.phase += self.ratio;
+        }
+        self.phase -= 1.0;
+        self.prev = sample;
+    }
+
+    pub fn push_block<F: FnMut(f32)>(&mut self, block: &[f32], mut emit: F) {
+        for &s in block {
+            self.push_sample(s, &mut emit);
+        }
+    }
+}
 
 pub struct SimpleReverb {
     buf: Vec<f32>,
@@ -64,12 +175,8 @@ pub fn mix_frame(
 pub fn list_audio_devices() -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>) {
     let host = cpal::default_host();
 
-    let default_in = host
-        .default_input_device()
-        .and_then(|d| d.name().ok());
-    let default_out = host
-        .default_output_device()
-        .and_then(|d| d.name().ok());
+    let default_in = host.default_input_device().and_then(|d| d.name().ok());
+    let default_out = host.default_output_device().and_then(|d| d.name().ok());
 
     let inputs = host
         .input_devices()
@@ -111,14 +218,16 @@ struct SharedAudioState {
     stems: Mutex<Option<Arc<LoadedStems>>>,
     is_playing: AtomicBool,
     finished: AtomicBool,
-    cursor_bits: AtomicU64, // f64 bits representing fractional sample index in stem sample_rate
+    generation: AtomicU64,
+    cursor_bits: AtomicU64,
+    output_sample_rate: AtomicU32,
     music_vol_bits: AtomicU32,
     guide_vol_bits: AtomicU32,
     mic_vol_bits: AtomicU32,
     mic_muted: AtomicBool,
     mic_reverb: AtomicBool,
     mic_active: AtomicBool,
-    mic_ring: Mutex<VecDeque<f32>>,
+    mic_ring: SpscRing,
 }
 
 impl SharedAudioState {
@@ -127,23 +236,26 @@ impl SharedAudioState {
             stems: Mutex::new(None),
             is_playing: AtomicBool::new(false),
             finished: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
             cursor_bits: AtomicU64::new(0.0f64.to_bits()),
+            output_sample_rate: AtomicU32::new(48000),
             music_vol_bits: AtomicU32::new(1.0f32.to_bits()),
             guide_vol_bits: AtomicU32::new(0.0f32.to_bits()),
             mic_vol_bits: AtomicU32::new(0.85f32.to_bits()),
             mic_muted: AtomicBool::new(false),
             mic_reverb: AtomicBool::new(false),
             mic_active: AtomicBool::new(false),
-            mic_ring: Mutex::new(VecDeque::with_capacity(8192)),
+            mic_ring: SpscRing::new(16384),
         }
     }
 
     fn cursor(&self) -> f64 {
-        f64::from_bits(self.cursor_bits.load(Ordering::Relaxed))
+        f64::from_bits(self.cursor_bits.load(Ordering::Acquire))
     }
 
-    fn set_cursor(&self, val: f64) {
-        self.cursor_bits.store(val.to_bits(), Ordering::Relaxed);
+    fn set_cursor_new_gen(&self, val: f64) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.cursor_bits.store(val.to_bits(), Ordering::Release);
     }
 }
 
@@ -207,11 +319,8 @@ impl AudioEngine {
                         output_device,
                         reply,
                     } => {
-                        // Always drop old mic stream first
                         input_stream = None;
-                        if let Ok(mut ring) = worker_shared.mic_ring.lock() {
-                            ring.clear();
-                        }
+                        worker_shared.mic_ring.clear();
 
                         match mode {
                             MicMode::Speaker => {
@@ -219,7 +328,6 @@ impl AudioEngine {
                                 let _ = reply.send(Ok(()));
                             }
                             MicMode::Notebook => {
-                                // Ensure output stream is active on the chosen output device
                                 if output_stream.is_none() || current_output_name != output_device {
                                     output_stream = None;
                                     match start_output_stream(
@@ -240,9 +348,12 @@ impl AudioEngine {
                                     }
                                 }
 
+                                let out_rate =
+                                    worker_shared.output_sample_rate.load(Ordering::Acquire);
                                 match start_input_stream(
                                     Arc::clone(&worker_shared),
                                     input_device.as_deref(),
+                                    out_rate,
                                 ) {
                                     Ok(s) => {
                                         input_stream = Some(s);
@@ -295,7 +406,7 @@ impl AudioEngine {
 
         self.shared.is_playing.store(false, Ordering::SeqCst);
         self.shared.finished.store(false, Ordering::SeqCst);
-        self.shared.set_cursor(0.0);
+        self.shared.set_cursor_new_gen(0.0);
         if let Ok(mut guard) = self.shared.stems.lock() {
             *guard = Some(loaded);
         }
@@ -320,7 +431,7 @@ impl AudioEngine {
 
     pub fn play(&self) {
         if self.shared.finished.load(Ordering::SeqCst) {
-            self.shared.set_cursor(0.0);
+            self.shared.set_cursor_new_gen(0.0);
             self.shared.finished.store(false, Ordering::SeqCst);
         }
         self.shared.is_playing.store(true, Ordering::SeqCst);
@@ -333,7 +444,7 @@ impl AudioEngine {
     pub fn stop(&self) {
         self.shared.is_playing.store(false, Ordering::SeqCst);
         self.shared.finished.store(false, Ordering::SeqCst);
-        self.shared.set_cursor(0.0);
+        self.shared.set_cursor_new_gen(0.0);
         if let Ok(mut guard) = self.shared.stems.lock() {
             *guard = None;
         }
@@ -344,7 +455,7 @@ impl AudioEngine {
             if let Some(ref stems) = *guard {
                 let max_sample = stems.inst_l.len().saturating_sub(1) as f64;
                 let target = (sec.max(0.0) * stems.sample_rate as f64).min(max_sample);
-                self.shared.set_cursor(target);
+                self.shared.set_cursor_new_gen(target);
                 self.shared.finished.store(false, Ordering::SeqCst);
             }
         }
@@ -368,6 +479,13 @@ impl AudioEngine {
             .mic_vol_bits
             .store(mic.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
         self.shared.mic_muted.store(mic_muted, Ordering::Relaxed);
+        self.shared.mic_reverb.store(mic_reverb, Ordering::Relaxed);
+    }
+
+    pub fn set_mic_settings(&self, mic_vol: f32, mic_reverb: bool) {
+        self.shared
+            .mic_vol_bits
+            .store(mic_vol.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
         self.shared.mic_reverb.store(mic_reverb, Ordering::Relaxed);
     }
 
@@ -493,9 +611,11 @@ fn start_output_stream(
     let stream_cfg: cpal::StreamConfig = config.into();
     let channels = stream_cfg.channels as usize;
     let out_rate = stream_cfg.sample_rate.0 as f64;
+    shared
+        .output_sample_rate
+        .store(stream_cfg.sample_rate.0, Ordering::Release);
 
     let mut reverb = SimpleReverb::new(stream_cfg.sample_rate.0);
-
     let err_fn = |err| eprintln!("Erro no stream de saída de áudio: {}", err);
 
     let stream = match sample_format {
@@ -567,18 +687,12 @@ fn render_output_frames<T, F>(
         None
     };
 
+    let gen_before = shared.generation.load(Ordering::Acquire);
     let mut cursor = shared.cursor();
-    let mut mic_samples = Vec::new();
+
+    // Keep SPSC ring buffer tight for minimal live-mic latency (~40 ms ceiling), zero heap allocs
     if mic_active {
-        if let Ok(mut ring) = shared.mic_ring.try_lock() {
-            // Keep ring buffer tight for minimal latency (< 40 ms)
-            while ring.len() > frames.max(1024) * 3 {
-                ring.pop_front();
-            }
-            for _ in 0..frames {
-                mic_samples.push(ring.pop_front().unwrap_or(0.0));
-            }
-        }
+        shared.mic_ring.trim_to(frames.max(1024) * 3);
     }
 
     for f in 0..frames {
@@ -594,8 +708,10 @@ fn render_output_frames<T, F>(
                 cursor += stems.sample_rate as f64 / out_rate;
                 (il, ir, vl, vr)
             } else {
-                shared.is_playing.store(false, Ordering::Relaxed);
-                shared.finished.store(true, Ordering::Relaxed);
+                if shared.generation.load(Ordering::Acquire) == gen_before {
+                    shared.is_playing.store(false, Ordering::Relaxed);
+                    shared.finished.store(true, Ordering::Relaxed);
+                }
                 (0.0, 0.0, 0.0, 0.0)
             }
         } else {
@@ -603,7 +719,7 @@ fn render_output_frames<T, F>(
         };
 
         let raw_mic = if mic_active {
-            mic_samples.get(f).copied().unwrap_or(0.0)
+            shared.mic_ring.pop().unwrap_or(0.0)
         } else {
             0.0
         };
@@ -629,14 +745,16 @@ fn render_output_frames<T, F>(
         }
     }
 
-    if stems_opt.is_some() {
-        shared.set_cursor(cursor);
+    // Only commit cursor if no concurrent seek / stop / load_stems happened mid-callback
+    if stems_opt.is_some() && shared.generation.load(Ordering::Acquire) == gen_before {
+        shared.cursor_bits.store(cursor.to_bits(), Ordering::Release);
     }
 }
 
 fn start_input_stream(
     shared: Arc<SharedAudioState>,
     device_name: Option<&str>,
+    output_rate: u32,
 ) -> Result<Stream, String> {
     let device = pick_input_device(device_name)?;
     let config: SupportedStreamConfig = device
@@ -645,16 +763,10 @@ fn start_input_stream(
     let sample_format = config.sample_format();
     let stream_cfg: cpal::StreamConfig = config.into();
     let channels = stream_cfg.channels.max(1) as usize;
+    let in_rate = stream_cfg.sample_rate.0;
     let err_fn = |err| eprintln!("Erro no stream do microfone: {}", err);
 
-    let push_mono = move |shared: &SharedAudioState, mono: f32| {
-        if let Ok(mut ring) = shared.mic_ring.try_lock() {
-            if ring.len() > 8192 {
-                ring.pop_front();
-            }
-            ring.push_back(mono);
-        }
-    };
+    let mut resampler = MicResampler::new(in_rate, output_rate);
 
     let stream = match sample_format {
         SampleFormat::F32 => device.build_input_stream(
@@ -662,7 +774,7 @@ fn start_input_stream(
             move |data: &[f32], _| {
                 for frame in data.chunks(channels) {
                     let sum: f32 = frame.iter().copied().sum();
-                    push_mono(&shared, sum / channels as f32);
+                    resampler.push_sample(sum / channels as f32, |s| shared.mic_ring.push(s));
                 }
             },
             err_fn,
@@ -673,7 +785,7 @@ fn start_input_stream(
             move |data: &[i16], _| {
                 for frame in data.chunks(channels) {
                     let sum: f32 = frame.iter().map(|&s| s as f32 / 32768.0).sum();
-                    push_mono(&shared, sum / channels as f32);
+                    resampler.push_sample(sum / channels as f32, |s| shared.mic_ring.push(s));
                 }
             },
             err_fn,
@@ -687,7 +799,7 @@ fn start_input_stream(
                         .iter()
                         .map(|&s| (s as f32 / 65535.0) * 2.0 - 1.0)
                         .sum();
-                    push_mono(&shared, sum / channels as f32);
+                    resampler.push_sample(sum / channels as f32, |s| shared.mic_ring.push(s));
                 }
             },
             err_fn,
@@ -744,5 +856,33 @@ mod tests {
         }
         assert!(peak < 1.5, "reverb peak exploded: {}", peak);
         assert!(tail < 1e-2, "reverb did not decay: {}", tail);
+    }
+
+    #[test]
+    fn test_mic_resampler_converts_16khz_to_48khz_preserving_ratio() {
+        let mut rs = MicResampler::new(16000, 48000);
+        let input: Vec<f32> = (0..160).map(|i| i as f32 / 160.0).collect();
+        let mut out = Vec::new();
+        rs.push_block(&input, |s| out.push(s));
+        assert!(
+            (out.len() as isize - 477).abs() <= 6,
+            "unexpected len {}",
+            out.len()
+        );
+        assert!(out.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn test_lock_free_ring_buffer_push_pop_and_drop_oldest_on_overflow() {
+        let rb = SpscRing::new(8);
+        for i in 0..10 {
+            rb.push(i as f32);
+        }
+        let mut drained = Vec::new();
+        while let Some(v) = rb.pop() {
+            drained.push(v);
+        }
+        assert!(drained.len() <= 8);
+        assert_eq!(*drained.last().unwrap(), 9.0);
     }
 }

@@ -36,13 +36,23 @@ pub fn run() {
     let queue_notify = Arc::new(Notify::new());
 
     if initial_settings.mic_mode == MicMode::Notebook {
-        let _ = audio.configure_mic(
+        match audio.configure_mic(
             MicMode::Notebook,
             initial_settings.mic_input_device.clone(),
             initial_settings.audio_output_device.clone(),
-        );
-        if let Ok(mut q) = queue.lock() {
-            q.set_mic_active(true);
+        ) {
+            Ok(()) => {
+                audio.set_mic_settings(initial_settings.mic_volume, initial_settings.mic_reverb);
+                if let Ok(mut q) = queue.lock() {
+                    q.set_mic_active(true);
+                }
+            }
+            Err(_) => {
+                // Saved mic unavailable at startup (e.g. unplugged USB mic): fall back safely to Speaker
+                if let Ok(mut s) = settings.lock() {
+                    s.mic_mode = MicMode::Speaker;
+                }
+            }
         }
     }
 

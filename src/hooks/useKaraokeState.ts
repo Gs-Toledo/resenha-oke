@@ -132,6 +132,11 @@ export function useKaraokeState() {
     api
       .onQueueUpdated((items) => {
         setQueue(items);
+      })
+      .then((u) => unlisteners.push(u));
+
+    api
+      .onLibraryUpdated(() => {
         refreshLibrary();
       })
       .then((u) => unlisteners.push(u));
@@ -193,22 +198,39 @@ export function useKaraokeState() {
     [showToast]
   );
 
+  const resetPlaybackClock = useCallback(() => {
+    setPlayback((prev) => ({
+      isPlaying: false,
+      positionSec: 0,
+      durationSec: 0,
+      finished: false,
+      micActive: prev.micActive,
+    }));
+  }, []);
+
   const playSongNow = useCallback(
     async (req: EnqueueRequest) => {
       try {
+        resetPlaybackClock();
         const items = await api.playSongNow(req);
         setQueue(items);
       } catch (e) {
         showToast(String(e), "error");
       }
     },
-    [showToast]
+    [resetPlaybackClock, showToast]
   );
 
-  const removeQueueItem = useCallback(async (itemId: string) => {
-    const items = await api.removeQueueItem(itemId);
-    setQueue(items);
-  }, []);
+  const removeQueueItem = useCallback(
+    async (itemId: string) => {
+      if (queue[0]?.id === itemId) {
+        resetPlaybackClock();
+      }
+      const items = await api.removeQueueItem(itemId);
+      setQueue(items);
+    },
+    [queue, resetPlaybackClock]
+  );
 
   const reorderQueue = useCallback(async (fromIdx: number, toIdx: number) => {
     const items = await api.reorderQueue(fromIdx, toIdx);
@@ -216,9 +238,10 @@ export function useKaraokeState() {
   }, []);
 
   const skipNext = useCallback(async () => {
+    resetPlaybackClock();
     const items = await api.skipNext();
     setQueue(items);
-  }, []);
+  }, [resetPlaybackClock]);
 
   const saveSettings = useCallback(
     async (next: AppSettings) => {

@@ -123,6 +123,8 @@ export const api = {
     listen<ToolProgressEvent>("tools-progress", (e) => cb(e.payload)),
   onQueueUpdated: (cb: (items: QueueItem[]) => void): Promise<UnlistenFn> =>
     listen<QueueItem[]>("queue-updated", (e) => cb(e.payload)),
+  onLibraryUpdated: (cb: () => void): Promise<UnlistenFn> =>
+    listen<void>("library-updated", () => cb()),
   onPlaybackTick: (
     cb: (snap: PlaybackSnapshot) => void
   ): Promise<UnlistenFn> =>

@@ -18,7 +18,11 @@ import {
   Wand2,
 } from "lucide-react";
 import { api, toAssetUrl } from "../api";
-import { findActiveLyricIndex, formatTime } from "../lib/lrc";
+import {
+  findActiveLyricIndex,
+  formatTime,
+  shouldAutoAdvanceTrack,
+} from "../lib/lrc";
 import type {
   AppSettings,
   LyricsLine,
@@ -48,7 +52,7 @@ export function KaraokeStage({
   onNotify,
 }: KaraokeStageProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const loadedItemKeyRef = useRef<string | null>(null);
+  const loadedItemIdRef = useRef<string | null>(null);
   const advancedForIdRef = useRef<string | null>(null);
 
   const [lyrics, setLyrics] = useState<LyricsLine[]>([]);
@@ -96,41 +100,50 @@ export function KaraokeStage({
 
   useEffect(() => {
     if (!currentItem || !readyMeta) {
-      loadedItemKeyRef.current = null;
+      loadedItemIdRef.current = null;
       setLyrics([]);
       setLyricsOffset(0);
       return;
     }
 
-    const itemKey = `${currentItem.id}:${readyMeta.lyricsPath ?? ""}:${readyMeta.updatedAt}`;
-    const sameTrack = loadedItemKeyRef.current?.startsWith(`${currentItem.id}:`);
+    let cancelled = false;
+    const sameTrack = loadedItemIdRef.current === currentItem.id;
 
     setLyricsOffset(readyMeta.lyricsOffsetSec ?? 0);
 
     if (currentItem.mode === "converted") {
       api
         .getSongLyrics(readyMeta.videoId, readyMeta.mode)
-        .then(setLyrics)
-        .catch(() => setLyrics([]));
+        .then((lines) => {
+          if (!cancelled) setLyrics(lines);
+        })
+        .catch(() => {
+          if (!cancelled) setLyrics([]);
+        });
 
       if (!sameTrack) {
-        loadedItemKeyRef.current = itemKey;
+        loadedItemIdRef.current = null;
         advancedForIdRef.current = null;
         setGuideVol(settings.guideVocalDefault);
         api
           .loadCurrentAudio()
           .then(async () => {
+            if (cancelled) return;
+            loadedItemIdRef.current = currentItem.id;
             const snap = await api.playerPlay();
+            if (cancelled) return;
             setPlayback(snap);
             if (videoRef.current) {
               videoRef.current.currentTime = 0;
               videoRef.current.play().catch(() => {});
             }
           })
-          .catch((e) => onNotify(String(e), "error"));
+          .catch((e) => {
+            if (!cancelled) onNotify(String(e), "error");
+          });
       }
     } else if (!sameTrack) {
-      loadedItemKeyRef.current = itemKey;
+      loadedItemIdRef.current = currentItem.id;
       advancedForIdRef.current = null;
       api.playerStop().catch(() => {});
       setLyrics([]);
@@ -138,6 +151,10 @@ export function KaraokeStage({
       setKaraokeDur(readyMeta.durationSec ?? 0);
       setKaraokePlaying(true);
     }
+
+    return () => {
+      cancelled = true;
+    };
   }, [currentItem, readyMeta, settings.guideVocalDefault, setPlayback, onNotify]);
 
   // Synchronize muted background <video> with Rust audio clock for Path B
@@ -151,22 +168,28 @@ export function KaraokeStage({
     } else if (!playback.isPlaying && !vid.paused) {
       vid.pause();
     }
-    const drift = Math.abs(vid.currentTime - playback.positionSec);
-    if (drift > 0.08) {
-      vid.currentTime = playback.positionSec;
+    if (vid.readyState >= 1 && !vid.seeking && Number.isFinite(vid.duration) && vid.duration > 0) {
+      const targetTime = Math.min(playback.positionSec, vid.duration);
+      const drift = Math.abs(vid.currentTime - targetTime);
+      if (drift > 0.08) {
+        vid.currentTime = targetTime;
+      }
     }
   }, [playback.isPlaying, playback.positionSec, currentItem, readyMeta?.videoPath]);
 
-  // Auto-advance queue when Path B track finishes
+  // Auto-advance queue when Path B track finishes (guarded against stale finished=true)
   useEffect(() => {
     if (
-      currentItem &&
-      currentItem.mode === "converted" &&
-      currentItem.status.stage === "ready" &&
-      playback.finished &&
-      advancedForIdRef.current !== currentItem.id
+      shouldAutoAdvanceTrack({
+        itemId: currentItem?.id ?? null,
+        loadedItemId: loadedItemIdRef.current,
+        alreadyAdvancedId: advancedForIdRef.current,
+        finished: playback.finished,
+        isConvertedReady:
+          currentItem?.mode === "converted" && currentItem?.status.stage === "ready",
+      })
     ) {
-      advancedForIdRef.current = currentItem.id;
+      advancedForIdRef.current = currentItem!.id;
       onSkipNext();
     }
   }, [playback.finished, currentItem, onSkipNext]);

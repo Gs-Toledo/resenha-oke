@@ -368,15 +368,21 @@ pub async fn regenerate_lyrics_whisper(
     };
 
     let paths = state.paths.clone();
-    let work_dir = paths.temp_dir().join(format!("whisper_{}", video_id));
+    let work_dir = paths
+        .temp_dir()
+        .join(format!("whisper_{}_{}", video_id, uuid::Uuid::new_v4()));
     let voc_buf = PathBuf::from(vocals_path);
     let lines = tokio::task::spawn_blocking(move || {
-        let res = transcribe_vocals_with_whisper(&paths, &voc_buf, &work_dir);
+        let res = transcribe_vocals_with_whisper(&paths, &voc_buf, &work_dir, None);
         let _ = fs::remove_dir_all(&work_dir);
         res
     })
     .await
     .map_err(|e| format!("Erro interno ao rodar Whisper: {}", e))??;
+
+    if lines.is_empty() {
+        return Err("O Whisper não conseguiu reconhecer trechos cantados nesta faixa; a letra anterior foi mantida.".to_string());
+    }
 
     let lrc_text = serialize_lrc(&lines);
     let updated = {
@@ -406,25 +412,53 @@ pub fn list_library(state: State<'_, AppState>) -> Vec<SongMeta> {
 pub fn delete_library_song(
     video_id: String,
     mode: SongMode,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<SongMeta>, String> {
+    let head_matches = state
+        .queue
+        .lock()
+        .ok()
+        .and_then(|q| {
+            q.items()
+                .first()
+                .map(|i| i.video_id == video_id && i.mode == mode)
+        })
+        .unwrap_or(false);
+    if head_matches {
+        state.audio.stop();
+    }
+    if let Ok(mut q) = state.queue.lock() {
+        q.remove_by_video(&video_id, mode);
+    }
+    emit_queue_update(&app, &state.queue);
+
     let mut lib = state
         .library
         .lock()
         .map_err(|_| "Erro ao acessar biblioteca.".to_string())?;
     lib.delete_song(&video_id, mode)?;
+    let _ = app.emit("library-updated", ());
     Ok(lib.list())
 }
 
 #[tauri::command]
-pub fn clear_library_cache(state: State<'_, AppState>) -> Result<u64, String> {
+pub fn clear_library_cache(app: AppHandle, state: State<'_, AppState>) -> Result<u64, String> {
     state.audio.stop();
+    if let Ok(mut q) = state.queue.lock() {
+        q.clear_all();
+    }
+    emit_queue_update(&app, &state.queue);
+
     let mut lib = state
         .library
         .lock()
         .map_err(|_| "Erro ao acessar biblioteca.".to_string())?;
-    lib.clear_all()?;
-    Ok(lib.total_size_bytes())
+    let res = lib.clear_all();
+    let size = lib.total_size_bytes();
+    let _ = app.emit("library-updated", ());
+    res?;
+    Ok(size)
 }
 
 #[tauri::command]
@@ -451,22 +485,19 @@ pub fn save_settings_cmd(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<AppSettings, String> {
-    save_settings(&state.paths, &settings)?;
-    if let Ok(mut guard) = state.settings.lock() {
-        *guard = settings.clone();
-    }
-    state.audio.set_volumes(
-        1.0,
-        settings.guide_vocal_default,
-        settings.mic_volume,
-        false,
-        settings.mic_reverb,
-    );
+    // Validate and configure hardware mic BEFORE persisting settings (prevents split-brain on failure)
     state.audio.configure_mic(
         settings.mic_mode,
         settings.mic_input_device.clone(),
         settings.audio_output_device.clone(),
     )?;
+    state
+        .audio
+        .set_mic_settings(settings.mic_volume, settings.mic_reverb);
+    save_settings(&state.paths, &settings)?;
+    if let Ok(mut guard) = state.settings.lock() {
+        *guard = settings.clone();
+    }
     if let Ok(mut q) = state.queue.lock() {
         q.set_mic_active(settings.mic_mode == MicMode::Notebook);
     }

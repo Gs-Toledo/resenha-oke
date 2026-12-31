@@ -1,6 +1,9 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -30,19 +33,77 @@ pub fn hidden_command(program: &Path) -> Command {
     cmd
 }
 
+/// Runs a subprocess while polling `cancel` every 50 ms, killing the child immediately on cancellation.
+pub fn run_command_cancellable(
+    cmd: &mut Command,
+    cancel: Option<&AtomicBool>,
+) -> Result<Output, String> {
+    if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
+        return Err("CANCELLED".to_string());
+    }
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Não foi possível iniciar processo auxiliar: {}", e))?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let status = loop {
+        if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            return Err("CANCELLED".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                let _ = child.kill();
+                return Err(format!("Erro aguardando processo auxiliar: {}", e));
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 pub fn extract_youtube_id(input: &str) -> Option<String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return None;
     }
 
-    // Bare 11-char ID is only matched inside URLs so normal words aren't misclassified
     let patterns = [
-        r"(?:youtube\.com/watch\?(?:[^#\s]*&)?v=)([A-Za-z0-9_-]{11})",
-        r"(?:youtu\.be/)([A-Za-z0-9_-]{11})",
-        r"(?:youtube\.com/shorts/)([A-Za-z0-9_-]{11})",
-        r"(?:youtube\.com/embed/)([A-Za-z0-9_-]{11})",
-        r"(?:youtube\.com/live/)([A-Za-z0-9_-]{11})",
+        r"(?i)^(?:https?://)?(?:www\.|m\.|music\.)?youtube\.com/watch\?(?:[^#\s]*&)?v=([A-Za-z0-9_-]{11})(?:$|[&#?/])",
+        r"(?i)^(?:https?://)?(?:www\.)?youtu\.be/([A-Za-z0-9_-]{11})(?:$|[&#?/])",
+        r"(?i)^(?:https?://)?(?:www\.|m\.)?youtube\.com/shorts/([A-Za-z0-9_-]{11})(?:$|[&#?/])",
+        r"(?i)^(?:https?://)?(?:www\.)?youtube\.com/embed/([A-Za-z0-9_-]{11})(?:$|[&#?/])",
+        r"(?i)^(?:https?://)?(?:www\.)?youtube\.com/live/([A-Za-z0-9_-]{11})(?:$|[&#?/])",
     ];
 
     for pat in patterns {
@@ -72,23 +133,33 @@ pub fn is_likely_karaoke(title: &str) -> bool {
     markers.iter().any(|m| lower.contains(m))
 }
 
+fn strip_unbracketed_suffix(s: &str) -> String {
+    let suffix_re = Regex::new(
+        r"(?i)(?:\s*[-–—|]\s*(?:clipe oficial|v[ií]deo oficial|official music video|official video|official audio|ao vivo|lyric video|letra|dvd|ac[uú]stico|hd|4k|remastered))+?\s*$",
+    )
+    .expect("valid regex");
+    let feat_re = Regex::new(r"(?i)\s+\b(?:feat\.?|ft\.?)\b.*$").expect("valid regex");
+    let step1 = suffix_re.replace_all(s.trim(), "");
+    let step2 = feat_re.replace_all(step1.trim(), "");
+    step2.trim().to_string()
+}
+
 pub fn clean_title_for_lyrics(title: &str) -> (Option<String>, String) {
-    // Remove bracketed / parenthetical metadata noise (Official Video, Ao Vivo, HD, 4K, etc.)
-    let bracket_re = Regex::new(r"(?i)[\(\[\{][^\)\]\}]*(official|oficial|video|vídeo|clipe|audio|áudio|lyric|letra|hd|4k|remaster|ao vivo|live|dvd|acústico|acustico|karaok|playback|hq|explicit|feat\.?|ft\.?)[^\)\]\}]*[\)\]\}]")
-        .expect("valid regex");
+    let bracket_re = Regex::new(
+        r"(?i)[\(\[\{][^\)\]\}]*\b(official|oficial|video|v[ií]deo|clipe|audio|[aá]udio|lyric|lyrics|letra|hd|4k|remaster|remastered|ao vivo|live|dvd|ac[uú]stico|acoustic|karaoke|karaok[eê]|playback|hq|explicit|feat|ft)\b[^\)\]\}]*[\)\]\}]",
+    )
+    .expect("valid regex");
     let cleaned = bracket_re.replace_all(title, " ");
 
-    // Collapse extra whitespace and trailing separators
     let ws_re = Regex::new(r"\s+").expect("valid regex");
-    let normalized = ws_re.replace_all(cleaned.trim(), " ").trim().to_string();
+    let normalized = strip_unbracketed_suffix(&ws_re.replace_all(cleaned.trim(), " "));
 
-    // Split "Artist - Track" if present
     for sep in [" - ", " – ", " — ", " | "] {
         if let Some((left, right)) = normalized.split_once(sep) {
-            let artist = left.trim();
-            let track = right.trim();
+            let artist = strip_unbracketed_suffix(left);
+            let track = strip_unbracketed_suffix(right);
             if !artist.is_empty() && !track.is_empty() {
-                return (Some(artist.to_string()), track.to_string());
+                return (Some(artist), track);
             }
         }
     }
@@ -216,6 +287,7 @@ pub fn download_karaoke_video(
     video_id: &str,
     out_dir: &Path,
     cookies: Option<&Path>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<PathBuf, String> {
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("Falha ao criar pasta de saída {:?}: {}", out_dir, e))?;
@@ -235,10 +307,7 @@ pub fn download_karaoke_video(
         .arg(&target_mp4)
         .arg(&url);
 
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Falha ao iniciar download do vídeo: {}", e))?;
-
+    let output = run_command_cancellable(&mut cmd, cancel)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(classify_yt_dlp_error(&stderr));
@@ -257,6 +326,7 @@ pub fn download_normal_media(
     out_dir: &Path,
     download_video: bool,
     cookies: Option<&Path>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<DownloadedMedia, String> {
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("Falha ao criar pasta de trabalho {:?}: {}", out_dir, e))?;
@@ -266,16 +336,10 @@ pub fn download_normal_media(
     let raw_media_template = out_dir.join("raw_media.%(ext)s");
     let video_mp4_target = out_dir.join("video.mp4");
 
-    // 1. Download media (with video if enabled, otherwise bestaudio) + try fetching subtitles
+    // 1. Download media cleanly without subtitle failures aborting the song
     let mut cmd = hidden_command(&paths.yt_dlp_path());
     apply_common_yt_dlp_args(&mut cmd, paths, cookies);
-    cmd.arg("--no-playlist")
-        .arg("--write-subs")
-        .arg("--write-auto-subs")
-        .arg("--sub-langs")
-        .arg("pt.*,pt,en.*,en")
-        .arg("--sub-format")
-        .arg("vtt/srt/best");
+    cmd.arg("--no-playlist");
 
     if download_video {
         cmd.arg("-f")
@@ -292,16 +356,12 @@ pub fn download_normal_media(
     }
     cmd.arg(&url);
 
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Falha ao executar yt-dlp para baixar a música: {}", e))?;
-
+    let output = run_command_cancellable(&mut cmd, cancel)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(classify_yt_dlp_error(&stderr));
     }
 
-    // Locate downloaded media file and optional subtitle file
     let source_media = if download_video && video_mp4_target.exists() {
         video_mp4_target.clone()
     } else {
@@ -309,9 +369,31 @@ pub fn download_normal_media(
             .ok_or_else(|| "Arquivo de mídia baixado não encontrado.".to_string())?
     };
 
-    let subtitles_vtt = pick_best_subtitle_file(out_dir);
+    // 2. Best-effort subtitle fetch with explicit language codes (never fails media download on HTTP 429)
+    let sub_dir = out_dir.join("subs");
+    let _ = fs::create_dir_all(&sub_dir);
+    let mut sub_cmd = hidden_command(&paths.yt_dlp_path());
+    apply_common_yt_dlp_args(&mut sub_cmd, paths, cookies);
+    sub_cmd
+        .arg("--no-playlist")
+        .arg("--skip-download")
+        .arg("--ignore-errors")
+        .arg("--write-subs")
+        .arg("--write-auto-subs")
+        .arg("--sub-langs")
+        .arg("pt-BR,pt,pt-PT,en,en-US")
+        .arg("--sub-format")
+        .arg("vtt/srt/best")
+        .arg("-o")
+        .arg(sub_dir.join("sub.%(ext)s"))
+        .arg(&url);
+    let _ = run_command_cancellable(&mut sub_cmd, cancel);
+    if cancel.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false) {
+        return Err("CANCELLED".to_string());
+    }
+    let subtitles_vtt = pick_best_subtitle_file(&sub_dir);
 
-    // 2. Convert audio to exact 44100 Hz stereo 16-bit PCM WAV for MDX-Net
+    // 3. Convert audio to exact 44100 Hz stereo 16-bit PCM WAV for MDX-Net
     let mut ff = hidden_command(&paths.ffmpeg_path());
     ff.arg("-y")
         .arg("-i")
@@ -325,15 +407,12 @@ pub fn download_normal_media(
         .arg("pcm_s16le")
         .arg(&audio_wav);
 
-    let ff_out = ff
-        .output()
-        .map_err(|e| format!("Falha ao executar ffmpeg.exe: {}", e))?;
+    let ff_out = run_command_cancellable(&mut ff, cancel)?;
     if !ff_out.status.success() || !audio_wav.exists() {
         let stderr = String::from_utf8_lossy(&ff_out.stderr);
         return Err(format!("FFmpeg falhou ao converter áudio para WAV: {}", stderr));
     }
 
-    // Remove temporary audio-only raw file if video wasn't kept
     if !download_video {
         let _ = fs::remove_file(&source_media);
     }
@@ -360,6 +439,27 @@ fn find_first_file_with_prefix(dir: &Path, prefix: &str) -> Option<PathBuf> {
     None
 }
 
+fn subtitle_priority_key(path: &Path) -> (u8, String) {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    // Exact preferred languages before auto-translated pairs like pt-en
+    let rank = if name.contains(".pt-br.") || name.ends_with(".pt-br.vtt") || name.ends_with(".pt-br.srt") {
+        0
+    } else if name.contains(".pt.") || name.ends_with(".pt.vtt") || name.ends_with(".pt.srt") {
+        1
+    } else if name.contains(".pt-pt.") {
+        2
+    } else if name.contains(".en.") || name.contains(".en-us.") {
+        3
+    } else {
+        4
+    };
+    (rank, name)
+}
+
 fn pick_best_subtitle_file(dir: &Path) -> Option<PathBuf> {
     let entries = fs::read_dir(dir).ok()?;
     let mut subs: Vec<PathBuf> = entries
@@ -372,17 +472,7 @@ fn pick_best_subtitle_file(dir: &Path) -> Option<PathBuf> {
                 .unwrap_or(false)
         })
         .collect();
-    // Prefer Portuguese before English
-    subs.sort_by_key(|p| {
-        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_lowercase();
-        if name.contains(".pt") {
-            0
-        } else if name.contains(".en") {
-            1
-        } else {
-            2
-        }
-    });
+    subs.sort_by_key(|p| subtitle_priority_key(p));
     subs.into_iter().next()
 }
 
@@ -446,5 +536,38 @@ mod tests {
         );
         assert!(age.to_lowercase().contains("idade"));
         assert!(age.to_lowercase().contains("cookies.txt"));
+    }
+
+    #[test]
+    fn test_extract_youtube_id_rejects_overlong_ids_and_non_youtube_hosts() {
+        assert_eq!(
+            extract_youtube_id("https://www.youtube.com/watch?v=dQw4w9WgXcQEXTRA"),
+            None
+        );
+        assert_eq!(
+            extract_youtube_id("https://notyoutube.com/watch?v=dQw4w9WgXcQ"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_clean_title_preserves_normal_words_and_strips_unbracketed_noise() {
+        let (_a, t1) = clean_title_for_lyrics("Happy Birthday (Acoustic Version)");
+        assert!(t1.contains("Birthday"), "should not strip 'Birthday': {}", t1);
+
+        let (a2, t2) = clean_title_for_lyrics("Legião Urbana - Tempo Perdido - Clipe Oficial");
+        assert_eq!(a2.as_deref(), Some("Legião Urbana"));
+        assert_eq!(t2, "Tempo Perdido");
+    }
+
+    #[test]
+    fn test_pick_best_subtitle_prefers_pt_br_over_auto_translated() {
+        let dir = tempfile::tempdir().unwrap();
+        let auto_tr = dir.path().join("raw.pt-en.vtt");
+        let pt_br = dir.path().join("raw.pt-BR.vtt");
+        fs::write(&auto_tr, "WEBVTT").unwrap();
+        fs::write(&pt_br, "WEBVTT").unwrap();
+        let picked = pick_best_subtitle_file(dir.path()).unwrap();
+        assert_eq!(picked.file_name().unwrap(), "raw.pt-BR.vtt");
     }
 }

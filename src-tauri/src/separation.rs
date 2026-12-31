@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ndarray::Array4;
@@ -14,7 +14,26 @@ use rustfft::FftPlanner;
 
 use crate::paths::AppPaths;
 
-static ORT_INIT: OnceLock<Result<(), String>> = OnceLock::new();
+static ORT_INITIALIZED: Mutex<bool> = Mutex::new(false);
+
+#[cfg(windows)]
+fn register_tools_dll_directory(dir: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" {
+        fn SetDllDirectoryW(lpPathName: *const u16) -> i32;
+    }
+    let wide: Vec<u16> = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let _ = SetDllDirectoryW(wide.as_ptr());
+    }
+}
+
+#[cfg(not(windows))]
+fn register_tools_dll_directory(_dir: &Path) {}
 
 #[derive(Debug, Clone)]
 pub struct MdxConfig {
@@ -272,8 +291,10 @@ fn write_stereo_wav(
         .finalize()
         .map_err(|e| SeparationError::Failed(e.to_string()))?;
 
-    let _ = fs::remove_file(path);
-    fs::rename(&tmp, path).map_err(|e| SeparationError::Failed(e.to_string()))?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        SeparationError::Failed(e.to_string())
+    })?;
     Ok(())
 }
 
@@ -401,7 +422,9 @@ impl OrtMdxRunner {
 
         if with_directml {
             builder = builder
-                .with_execution_providers([DirectMLExecutionProvider::default().build()])
+                .with_execution_providers([
+                    DirectMLExecutionProvider::default().build().error_on_failure()
+                ])
                 .map_err(|e| SeparationError::Failed(e.to_string()))?;
         }
 
@@ -449,13 +472,19 @@ fn ensure_ort_initialized(paths: &AppPaths) -> Result<(), SeparationError> {
     if !dll.exists() {
         return Err(SeparationError::ModelMissing);
     }
-    let res = ORT_INIT.get_or_init(|| {
-        ort::init_from(dll.to_string_lossy().to_string())
-            .commit()
-            .map(|_| ())
-            .map_err(|e| format!("Falha ao inicializar ONNX Runtime: {}", e))
-    });
-    res.clone().map_err(SeparationError::Failed)
+    let mut initialized = ORT_INITIALIZED
+        .lock()
+        .map_err(|_| SeparationError::Failed("Lock ONNX Runtime corrompido.".into()))?;
+    if *initialized {
+        return Ok(());
+    }
+    // Ensure Windows resolves companion DLLs (DirectML.dll, onnxruntime_providers_shared.dll) in tools/
+    register_tools_dll_directory(&paths.tools_dir());
+    ort::init_from(dll.to_string_lossy().to_string())
+        .commit()
+        .map_err(|e| SeparationError::Failed(format!("Falha ao inicializar ONNX Runtime: {}", e)))?;
+    *initialized = true;
+    Ok(())
 }
 
 pub fn separate_vocals<F>(

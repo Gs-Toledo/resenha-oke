@@ -68,9 +68,10 @@ impl LibraryStore {
             .map_err(|e| format!("Falha ao serializar índice da biblioteca: {}", e))?;
         fs::write(&tmp, raw)
             .map_err(|e| format!("Falha ao gravar índice temporário: {}", e))?;
-        let _ = fs::remove_file(&target);
-        fs::rename(&tmp, &target)
-            .map_err(|e| format!("Falha ao salvar índice da biblioteca: {}", e))?;
+        fs::rename(&tmp, &target).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("Falha ao salvar índice da biblioteca: {}", e)
+        })?;
         Ok(())
     }
 
@@ -78,12 +79,25 @@ impl LibraryStore {
         self.paths.library_dir().join(cache_key(video_id, mode))
     }
 
+    fn sanitize_meta(meta: &SongMeta) -> Option<SongMeta> {
+        if !Self::is_meta_intact(meta) {
+            return None;
+        }
+        let mut clean = meta.clone();
+        if clean.mode == SongMode::Converted && !is_valid_file(&clean.video_path) {
+            clean.video_path = None;
+        }
+        if !is_valid_file(&clean.lyrics_path) {
+            clean.lyrics_path = None;
+        }
+        Some(clean)
+    }
+
     pub fn list(&self) -> Vec<SongMeta> {
         let mut items: Vec<SongMeta> = self
             .entries
             .values()
-            .filter(|m| Self::is_meta_intact(m))
-            .cloned()
+            .filter_map(Self::sanitize_meta)
             .collect();
         items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         items
@@ -101,11 +115,7 @@ impl LibraryStore {
     pub fn get_valid_cache(&self, video_id: &str, mode: SongMode) -> Option<SongMeta> {
         let key = cache_key(video_id, mode);
         let meta = self.entries.get(&key)?;
-        if Self::is_meta_intact(meta) {
-            Some(meta.clone())
-        } else {
-            None
-        }
+        Self::sanitize_meta(meta)
     }
 
     pub fn upsert(&mut self, mut meta: SongMeta) -> Result<(), String> {
@@ -180,29 +190,43 @@ impl LibraryStore {
 
     pub fn delete_song(&mut self, video_id: &str, mode: SongMode) -> Result<(), String> {
         let key = cache_key(video_id, mode);
-        self.entries.remove(&key);
         let dir = self.song_dir(video_id, mode);
         if dir.exists() {
             fs::remove_dir_all(&dir)
-                .map_err(|e| format!("Falha ao remover arquivos da música: {}", e))?;
+                .map_err(|e| format!("Falha ao remover arquivos da música (feche/pare a reprodução primeiro): {}", e))?;
         }
+        self.entries.remove(&key);
         self.save_index()
     }
 
     pub fn clear_all(&mut self) -> Result<(), String> {
-        self.entries.clear();
         let lib_dir = self.paths.library_dir();
+        let mut errors = Vec::new();
         if lib_dir.exists() {
             for entry in fs::read_dir(&lib_dir).into_iter().flatten().flatten() {
                 let p = entry.path();
-                if p.is_dir() {
-                    let _ = fs::remove_dir_all(&p);
+                if p.file_name().and_then(|n| n.to_str()) == Some("index.json") {
+                    continue;
+                }
+                let res = if p.is_dir() {
+                    fs::remove_dir_all(&p)
                 } else {
-                    let _ = fs::remove_file(&p);
+                    fs::remove_file(&p)
+                };
+                if let Err(e) = res {
+                    errors.push(format!("{:?}: {}", p.file_name().unwrap_or_default(), e));
                 }
             }
         }
-        self.save_index()
+        self.entries.retain(|_, meta| Self::is_meta_intact(meta));
+        self.save_index()?;
+        if !errors.is_empty() {
+            return Err(format!(
+                "Alguns arquivos estavam em uso e não puderam ser apagados: {}",
+                errors.join("; ")
+            ));
+        }
+        Ok(())
     }
 
     pub fn total_size_bytes(&self) -> u64 {
@@ -344,5 +368,26 @@ mod tests {
         assert!(store.list().is_empty());
         let after = store.total_size_bytes();
         assert!(after < before);
+    }
+
+    #[test]
+    fn test_deleted_optional_video_on_converted_song_sanitizes_video_path() {
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::from_root(dir.path().to_path_buf());
+        let mut store = LibraryStore::load(&paths);
+        let mut meta = sample_meta(&paths, "vid12345678", SongMode::Converted);
+        let video_file = paths
+            .library_dir()
+            .join("vid12345678_converted")
+            .join("video.mp4");
+        fs::write(&video_file, b"mp4").unwrap();
+        meta.video_path = Some(video_file.to_string_lossy().to_string());
+        store.upsert(meta).unwrap();
+
+        fs::remove_file(&video_file).unwrap();
+        let hit = store
+            .get_valid_cache("vid12345678", SongMode::Converted)
+            .expect("stems still intact, should still cache-hit");
+        assert_eq!(hit.video_path, None);
     }
 }

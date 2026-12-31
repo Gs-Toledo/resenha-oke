@@ -25,7 +25,7 @@
       "csp": "default-src 'self'; img-src 'self' asset: http://asset.localhost https://asset.localhost https://i.ytimg.com https://*.ytimg.com data: blob:; media-src 'self' asset: http://asset.localhost https://asset.localhost blob:; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost;",
       "assetProtocol": {
         "enable": true,
-        "scope": ["$APPLOCALDATA/resenha-oke/**", "**"]
+        "scope": ["$APPLOCALDATA/resenha-oke/**"]
       }
     }
   },
